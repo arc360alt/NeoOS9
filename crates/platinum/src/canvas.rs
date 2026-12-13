@@ -233,6 +233,17 @@ impl Image {
         out
     }
 
+    /// Half see-through and greyed: something not available yet (an
+    /// unmounted disk).
+    pub fn faded(&self) -> Image {
+        let mut out = self.tinted(0xFFBBBBBB, 110);
+        for p in out.px.iter_mut() {
+            let a = (*p >> 24) / 2;
+            *p = (a << 24) | (*p & 0xFF_FFFF);
+        }
+        out
+    }
+
     /// Tinted towards `c` by `t`/255, keeping alpha.
     pub fn tinted(&self, c: Color, t: u32) -> Image {
         let mut out = self.clone();

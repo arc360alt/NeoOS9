@@ -22,6 +22,9 @@ pub struct Builtin {
 pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "seeker", name: "Seeker", icon: "neo-logo", kind: Kind::App, about: "Browse your disks, folders and files." },
     Builtin { id: "scribe", name: "Scribe", icon: "doc-text", kind: Kind::App, about: "A simple text editor." },
+    Builtin { id: "terminal", name: "Terminal", icon: "app-terminal", kind: Kind::App, about: "Your shell, in a NeoOS window." },
+    Builtin { id: "media", name: "Media Player", icon: "app-media", kind: Kind::App, about: "Play movies and sound, and look at pictures." },
+    Builtin { id: "browser", name: "Voyager", icon: "internet-location", kind: Kind::App, about: "Browse the web." },
     Builtin { id: "calculator", name: "Calculator", icon: "app-calculator", kind: Kind::Accessory, about: "A desk calculator." },
     Builtin { id: "notepad", name: "Note Pad", icon: "app-notepad", kind: Kind::Accessory, about: "Jot down notes on numbered pages." },
     Builtin { id: "stickies", name: "Stickies", icon: "clipping", kind: Kind::Accessory, about: "Sticky notes that stay on your desktop." },
@@ -42,6 +45,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "panel:startup", name: "Startup Items", icon: "sf-startup-items", kind: Kind::Panel, about: "Programs to open when you log in." },
     Builtin { id: "panel:network", name: "Network", icon: "ext-ethernet", kind: Kind::Panel, about: "Network interfaces and addresses." },
     Builtin { id: "panel:controlstrip", name: "Control Strip", icon: "control-panels", kind: Kind::Panel, about: "The strip of quick settings and the system tray." },
+    Builtin { id: "panel:defaultapps", name: "Default Apps", icon: "sf-application-support", kind: Kind::Panel, about: "The programs that open web pages, folders, text, pictures, movies and music." },
     Builtin { id: "panel:menu", name: "NeoOS Menu Options", icon: "cp-zacmenu", kind: Kind::Panel, about: "Items in the NeoOS menu." },
 ];
 

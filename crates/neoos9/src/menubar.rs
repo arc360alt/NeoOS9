@@ -7,8 +7,7 @@ use crate::tray::Tray;
 use neoui::menutrack::{self, BarContext, TrackOpts, TrackResult};
 use neoui::xdg::{self, DesktopEntry};
 use neoui::{App, Cx, Menu, MenuItem, Ui, WinId, WinKind, WindowSpec};
-use platinum::font;
-use platinum::menu::{self as pmenu, BAR_H};
+use platinum::menu::{self as pmenu, BarDims};
 use platinum::{icons, Canvas, Image, Rect, BLACK, WHITE};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -42,6 +41,22 @@ struct MenuBar {
     logo: Image,
     tray: Option<Tray>,
     strip: Option<Strip>,
+    /// DBus (StatusNotifierItem) tray icons.
+    sni: Option<crate::sni::Sni>,
+    /// Where tray icons go: the menu bar or the Control Strip.
+    tray_host: WinId,
+    tray_atom: u32,
+    /// The bar's size setting.
+    bar: BarDims,
+    /// When the clock next changes.
+    clock_due: Instant,
+}
+
+/// An SNI icon at `size` pixels.
+fn sni_icon(it: &crate::sni::Item, size: i32) -> Option<Image> {
+    // No icon of its own: the generic application icon, so it can be clicked.
+    let i = it.icon.clone().or_else(|| icons::icon("application", if size > 16 { 32 } else { 16 }))?;
+    Some(if i.w == size && i.h == size { i } else { i.resized(size, size) })
 }
 
 /// The menu bar's colour as an X pixel (tray icons sit on it).
@@ -51,7 +66,8 @@ pub fn run() {
     neoui::run("Menu Bar", "NeoOS9-MenuBar", None, |cx| {
         let (sw, _) = cx.x.screen_size();
         let w = sw / cx.scale;
-        let win = cx.open_window(WindowSpec::new("Menu Bar", w, BAR_H).kind(WinKind::Dock).at(0, 0).fixed());
+        let bar = pmenu::bar_dims_for(&cx.settings);
+        let win = cx.open_window(WindowSpec::new("Menu Bar", w, bar.h).kind(WinKind::Dock).at(0, 0).fixed());
         let root = cx.x.root;
         let _ = cx.x.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
         // Warm the icon cache in the background.
@@ -73,11 +89,32 @@ pub fn run() {
             apps_loaded: Instant::now(),
             open: None,
             show_date: false,
-            logo: icons::logo(16),
+            logo: icons::logo(bar.icon),
             tray: None,
             strip: None,
+            sni: None,
+            tray_host: win,
+            tray_atom: 0,
+            bar,
+            clock_due: Instant::now(),
         };
-        mb.tray = Tray::start(&cx.x, win, 16 * cx.scale, BAR_PIXEL);
+        mb.tray = Tray::start(&cx.x, win, bar.icon * cx.scale, BAR_PIXEL);
+        // DBus tray items: the worker pokes us through X when they change.
+        let atom = cx.x.conn.intern_atom(false, b"_NEOOS9_TRAY_CHANGED").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        mb.tray_atom = atom;
+        let poke_conn: std::sync::Mutex<Option<x11rb::rust_connection::RustConnection>> = std::sync::Mutex::new(None);
+        mb.sni = crate::sni::start(move || {
+            use x11rb::connection::Connection as _;
+            let mut g = poke_conn.lock().unwrap();
+            if g.is_none() {
+                *g = x11rb::connect(None).ok().map(|(c, _)| c);
+            }
+            if let Some(c) = g.as_ref() {
+                let ev = ClientMessageEvent::new(32, win, atom, [0u32; 5]);
+                let _ = c.send_event(false, win, EventMask::NO_EVENT, ev);
+                let _ = c.flush();
+            }
+        });
         mb.apply_strip(cx);
         mb.refresh_active(cx);
         mb
@@ -135,9 +172,17 @@ impl MenuBar {
             (Some(st), true) => st.win,
             _ => self.win,
         };
-        if let Some(t) = &mut self.tray {
-            t.set_host(&cx.x, host, 16 * cx.scale, BAR_PIXEL);
+        if let Some(st) = &mut self.strip {
+            st.reload(&cx.settings);
         }
+        let size = match (&self.strip, in_strip) {
+            (Some(st), true) => st.d.icon,
+            _ => self.bar.icon,
+        };
+        if let Some(t) = &mut self.tray {
+            t.set_host(&cx.x, host, size * cx.scale, BAR_PIXEL);
+        }
+        self.tray_host = host;
         if !want {
             if let Some(st) = self.strip.take() {
                 cx.close(st.win);
@@ -150,19 +195,109 @@ impl MenuBar {
         cx.redraw(self.win);
     }
 
-    /// Tray icons shown in `host`.
-    fn tray_count(&self, host: WinId) -> usize {
+    /// Fit the window and its strut to the screen width and the bar's size.
+    fn resize_bar(&mut self, cx: &mut Cx) {
+        let (w, h) = (self.w, self.bar.h);
+        cx.resize(self.win, w, h);
+        let s = cx.scale as u32;
+        let a = cx.x.atoms;
+        cx.x.set_cardinals(self.win, a._NET_WM_STRUT, &[0, 0, h as u32 * s, 0]);
+        cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, h as u32 * s, 0, 0, 0, 0, 0, 0, w as u32 * s, 0, 0]);
+        cx.x.flush();
+        cx.redraw(self.win);
+    }
+
+    /// XEmbed tray icons shown in `host`.
+    fn xembed_count(&self, host: WinId) -> usize {
         self.tray.as_ref().filter(|t| t.host() == host).map(|t| t.visible()).unwrap_or(0)
+    }
+
+    fn sni_items(&self) -> Vec<crate::sni::Item> {
+        self.sni.as_ref().map(|s| s.visible()).unwrap_or_default()
+    }
+
+    /// All tray icons shown in `host`.
+    fn tray_count(&self, host: WinId) -> usize {
+        if host != self.tray_host {
+            return 0;
+        }
+        self.xembed_count(host) + self.sni_items().len()
+    }
+
+    /// Logical origins of the menu bar's tray slots.
+    fn bar_slots(&self, cx: &Cx) -> Vec<(i32, i32)> {
+        let n = self.tray_count(self.win) as i32;
+        if n == 0 {
+            return vec![];
+        }
+        let (_, _, app_r) = self.layout(cx);
+        let b = self.bar;
+        let step = b.icon + 4;
+        let x0 = app_r.x - n * step - 4;
+        (0..n).map(|k| (x0 + k * step + 2, (b.h - b.icon) / 2)).collect()
+    }
+
+    /// Clicks, the wheel and right clicks on DBus tray icons at `slots`.
+    fn sni_input(&mut self, ui: &mut Ui, slots: &[(i32, i32)], size: i32) {
+        let items = self.sni_items();
+        let Some(sni) = &self.sni else { return };
+        for (it, &(x, y)) in items.iter().zip(slots) {
+            let r = Rect::new(x - 2, y - 2, size + 4, size + 4);
+            let left = ui.pressed_in(r);
+            let right = !left && ui.right_pressed_in(r);
+            let middle = ui.input().middle_pressed && ui.hover(r);
+            let sc = ui.take_scroll(r);
+            if sc != 0 {
+                sni.scroll(it, -sc);
+            }
+            let (rx, ry) = ui.root_mouse();
+            if middle {
+                sni.secondary_activate(it, rx, ry);
+            }
+            if !left && !right {
+                continue;
+            }
+            ui.cancel_press();
+            if left && !it.item_is_menu && sni.activate(it, rx, ry) {
+                return;
+            }
+            let menu = sni.menu(it);
+            if menu.is_empty() {
+                sni.context_menu(it, rx, ry);
+                return;
+            }
+            let s = ui.cx.scale;
+            let (_, mh) = pmenu::menu_size(&menu);
+            let (mx, top) = ui.to_root(r.x, r.y);
+            let (_, sh) = ui.cx.x.screen_size();
+            let my = if top > sh / 2 { top - mh * s } else { top + r.h * s };
+            if let Some(id) = ui.popup_menu_at(&menu, mx, my) {
+                sni.menu_event(it, &id);
+            }
+            ui.changed();
+            return;
+        }
     }
 
     fn strip_ui(&mut self, ui: &mut Ui) {
         let Some(win) = self.strip.as_ref().map(|s| s.win) else { return };
         let n = self.tray_count(win);
         let Some(st) = &mut self.strip else { return };
+        let size = st.d.icon;
         let (pos, chosen) = st.ui(ui, n);
+        let nx = self.xembed_count(win).min(pos.len());
         if let Some(t) = self.tray.as_mut().filter(|t| t.host() == win) {
-            t.place(&ui.cx.x, &pos);
+            t.place(&ui.cx.x, &pos[..nx]);
         }
+        // DBus icons in the slots after the XEmbed ones.
+        let s = ui.cx.scale;
+        let slots: Vec<(i32, i32)> = pos[nx..].iter().map(|&(x, y)| (x / s, y / s)).collect();
+        for (it, &(x, y)) in self.sni_items().iter().zip(&slots) {
+            if let Some(img) = sni_icon(it, size) {
+                ui.c.image(&img, x, y);
+            }
+        }
+        self.sni_input(ui, &slots, size);
         let Some(id) = chosen else { return };
         match id.as_str() {
             "cs.collapse" => {
@@ -357,15 +492,18 @@ impl MenuBar {
     }
 
     fn layout(&self, cx: &Cx) -> (Vec<Title>, Rect, Rect) {
-        let f = font::system();
+        let b = self.bar;
+        let f = b.font();
+        let (h, ic, pad) = (b.h, b.icon, b.pad);
         let w = self.w;
-        let mut titles = vec![Title { x0: 5, x1: 39, ink_x: 15, label: String::new(), icon: Some(self.logo.clone()) }];
+        let logo_x1 = 5 + pad + ic + pad - 2;
+        let mut titles = vec![Title { x0: 5, x1: logo_x1, ink_x: 5 + pad, label: String::new(), icon: Some(self.logo.clone()) }];
         // The Application menu and the clock on the right.
-        let name = f.truncate(&self.info.name, 150);
+        let name = f.truncate(&self.info.name, 150 * ic / 16);
         let name_w = f.width(&name);
         let app_x1 = w - 6;
-        let app_x0 = app_x1 - (16 + 6 + name_w) - 14;
-        let app_r = Rect::new(app_x0, 0, app_x1 - app_x0 + 1, BAR_H);
+        let app_x0 = app_x1 - (ic + 6 + name_w) - 14;
+        let app_r = Rect::new(app_x0, 0, app_x1 - app_x0 + 1, h);
         let tm = local_tm();
         let clock = if cx.settings.clock_visible() {
             let mut t = format_time(&cx.settings, &tm);
@@ -378,43 +516,54 @@ impl MenuBar {
         };
         let cw = f.width(&clock);
         let tray_n = self.tray_count(self.win) as i32;
-        let tray_w = if tray_n > 0 { tray_n * 20 + 6 } else { 0 };
-        let clock_r = Rect::new(app_x0 - 14 - cw - tray_w, 0, cw + 8, BAR_H);
-        let mut ink = 43;
+        let tray_w = if tray_n > 0 { tray_n * (ic + 4) + 6 } else { 0 };
+        let clock_r = Rect::new(app_x0 - 14 - cw - tray_w, 0, cw + 8, h);
+        let mut ink = logo_x1 + 4;
         for m in self.app_menus() {
             let iw = f.ink_width(&m.title).max(4);
-            let x1 = ink + iw - 1 + 10;
-            if x1 > clock_r.x - 10 {
+            let x1 = ink + iw - 1 + pad;
+            if x1 > clock_r.x - pad {
                 break;
             }
-            titles.push(Title { x0: ink - 10, x1, ink_x: ink, label: m.title.clone(), icon: None });
-            ink += iw + 16;
+            titles.push(Title { x0: ink - pad, x1, ink_x: ink, label: m.title.clone(), icon: None });
+            ink += iw + pad + 6;
         }
-        titles.push(Title { x0: app_x0, x1: app_x1, ink_x: app_x0 + 7 + 16 + 6, label: name, icon: self.info.icon.clone() });
+        let icon = self.info.icon.clone().map(|i| if i.w == ic { i } else { i.resized(ic, ic) });
+        titles.push(Title { x0: app_x0, x1: app_x1, ink_x: app_x0 + 7 + ic + 6, label: name, icon });
         (titles, clock_r, app_r)
     }
 
     fn paint(&self, c: &mut Canvas, cx: &Cx) {
-        let f = font::system();
-        pmenu::paint_bar(c, self.w);
+        let b = self.bar;
+        let f = b.font();
+        let (base, iy) = (b.baseline(), (b.h - b.icon) / 2);
+        pmenu::paint_bar_h(c, self.w, b.h);
         let (titles, clock_r, _) = self.layout(cx);
         let accent = cx.accent;
         let n = titles.len();
         for (i, t) in titles.iter().enumerate() {
             let open = self.open == Some(i);
             if open {
-                pmenu::paint_title_hilite(c, t.x0, t.x1, &accent);
+                pmenu::paint_title_hilite_h(c, t.x0, t.x1, b.h, &accent);
             }
             let col = if open { WHITE } else { BLACK };
             if i == 0 {
-                c.image(&self.logo, t.ink_x, 2);
+                c.image(&self.logo, t.ink_x, iy);
             } else if i == n - 1 {
                 if let Some(ic) = &t.icon {
-                    c.image(ic, t.x0 + 7, 2);
+                    c.image(ic, t.x0 + 7, iy);
                 }
-                f.draw(c, t.ink_x, 14, &t.label, col);
+                f.draw(c, t.ink_x, base, &t.label, col);
             } else {
-                f.draw_ink_at(c, t.ink_x, 14, &t.label, col);
+                f.draw_ink_at(c, t.ink_x, base, &t.label, col);
+            }
+        }
+        // DBus tray icons, after the XEmbed ones.
+        let slots = self.bar_slots(cx);
+        let nx = self.xembed_count(self.win).min(slots.len());
+        for (it, &(x, y)) in self.sni_items().iter().zip(&slots[nx..]) {
+            if let Some(img) = sni_icon(it, b.icon) {
+                c.image(&img, x, y);
             }
         }
         let tm = local_tm();
@@ -423,14 +572,15 @@ impl MenuBar {
             if self.show_date || cx.settings.clock_show_date() {
                 t = format!("{}  {}", format_date(&tm, false), t);
             }
-            f.draw(c, clock_r.x + 4, 14, &t, BLACK);
+            f.draw(c, clock_r.x + 4, base, &t, BLACK);
         }
     }
 
     fn paint_now(&self, cx: &Cx) {
-        let mut c = Canvas::new(self.w, BAR_H);
+        let h = self.bar.h;
+        let mut c = Canvas::new(self.w, h);
         self.paint(&mut c, cx);
-        cx.x.put_canvas(self.win, &c, Rect::new(0, 0, self.w, BAR_H), cx.scale);
+        cx.x.put_canvas(self.win, &c, Rect::new(0, 0, self.w, h), cx.scale);
         cx.x.flush();
     }
 
@@ -464,9 +614,9 @@ impl MenuBar {
             let mx = if cur == n - 1 { (t.x1 + 1 - mw).max(0) } else { t.x0 };
             let opts = TrackOpts {
                 x: mx * s,
-                y: (BAR_H - 1) * s,
+                y: (self.bar.h - 1) * s,
                 min_w: 0,
-                bar: Some(BarContext { titles: &spans, current: cur, bar_h: BAR_H * s }),
+                bar: Some(BarContext { titles: &spans, current: cur, bar_h: self.bar.h * s }),
                 hilite: None,
                 accent: cx.accent,
                 scale: s,
@@ -621,19 +771,19 @@ impl App for MenuBar {
         }
         self.paint(ui.c, ui.cx);
         // Tray icons between the clock and the Application menu.
-        let n = self.tray_count(self.win) as i32;
-        if n > 0 {
-            let (_, _, app_r) = self.layout(ui.cx);
+        let slots = self.bar_slots(ui.cx);
+        if !slots.is_empty() {
             let s = ui.cx.scale;
-            let x0 = app_r.x - n * 20 - 4;
-            let pos: Vec<(i32, i32)> = (0..n).map(|k| ((x0 + k * 20 + 2) * s, 2 * s)).collect();
-            if let Some(t) = &mut self.tray {
+            let nx = self.xembed_count(self.win).min(slots.len());
+            let pos: Vec<(i32, i32)> = slots[..nx].iter().map(|&(x, y)| (x * s, y * s)).collect();
+            if let Some(t) = self.tray.as_mut().filter(|t| t.host() == self.win) {
                 t.place(&ui.cx.x, &pos);
             }
+            self.sni_input(ui, &slots[nx..], self.bar.icon);
         }
         if ui.pressed() {
             let (mx, my) = ui.mouse();
-            if my < BAR_H {
+            if my < self.bar.h {
                 let (titles, clock_r, _) = self.layout(ui.cx);
                 if let Some(i) = titles.iter().position(|t| mx >= t.x0 && mx <= t.x1) {
                     ui.cancel_press();
@@ -648,10 +798,23 @@ impl App for MenuBar {
     }
 
     fn tick(&mut self, cx: &mut Cx) {
-        cx.redraw(self.win);
-        let tm = local_tm();
-        let ms = if cx.settings.clock_seconds() { 1000 - (now_ms() % 1000) } else { (60 - tm.tm_sec as u64) * 1000 };
-        cx.set_timer(ms.max(200));
+        let now = Instant::now();
+        if now >= self.clock_due {
+            cx.redraw(self.win);
+            let tm = local_tm();
+            let ms = if cx.settings.clock_seconds() { 1000 - (now_ms() % 1000) } else { (60 - tm.tm_sec as u64) * 1000 };
+            self.clock_due = now + std::time::Duration::from_millis(ms.max(200));
+        }
+        let mut next = self.clock_due.saturating_duration_since(now).as_millis() as u64;
+        // An auto-hiding Control Strip watches the windows and the pointer.
+        if let Some(win) = self.strip.as_ref().map(|s| s.win) {
+            let n = self.tray_count(win);
+            if let Some(st) = self.strip.as_mut().filter(|s| s.layer == strip::Layer::AutoHide) {
+                st.autohide_tick(cx, n);
+                next = next.min(120);
+            }
+        }
+        cx.set_timer(next.max(20));
     }
 
     fn alert_result(&mut self, cx: &mut Cx, tag: &str, button: usize) {
@@ -659,6 +822,15 @@ impl App for MenuBar {
     }
 
     fn x_event(&mut self, cx: &mut Cx, ev: &Event) -> bool {
+        if let Event::ClientMessage(e) = ev {
+            if e.window == self.win && e.type_ == self.tray_atom && self.tray_atom != 0 {
+                cx.redraw(self.win);
+                if let Some(st) = &self.strip {
+                    cx.redraw(st.win);
+                }
+                return true;
+            }
+        }
         if let Some(t) = &mut self.tray {
             match t.handle(&cx.x, ev) {
                 Some(changed) => {
@@ -691,9 +863,7 @@ impl App for MenuBar {
                 let w = e.width as i32 / cx.scale;
                 if w != self.w {
                     self.w = w;
-                    cx.resize(self.win, w, BAR_H);
-                    let s = cx.scale as u32;
-                    cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, BAR_H as u32 * s, 0, 0, 0, 0, 0, 0, w as u32 * s, 0, 0]);
+                    self.resize_bar(cx);
                 }
                 if let Some(st) = &mut self.strip {
                     st.screen_changed();
@@ -710,7 +880,14 @@ impl App for MenuBar {
     }
 
     fn settings_changed(&mut self, cx: &mut Cx) {
+        self.clock_due = Instant::now();
         cx.set_timer(10);
+        let bar = pmenu::bar_dims_for(&cx.settings);
+        if bar != self.bar {
+            self.bar = bar;
+            self.logo = icons::logo(bar.icon);
+            self.resize_bar(cx);
+        }
         self.apply_strip(cx);
     }
 

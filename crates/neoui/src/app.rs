@@ -45,6 +45,9 @@ pub struct WindowSpec {
     pub zoomable: bool,
     pub bg: Color,
     pub icon: Option<Image>,
+    /// Ctrl keys go to the app (a terminal): menu shortcuts then need
+    /// Ctrl+Shift, or the Super key.
+    pub raw_ctrl: bool,
 }
 
 impl WindowSpec {
@@ -62,7 +65,12 @@ impl WindowSpec {
             zoomable: true,
             bg: platinum::gray(0xD),
             icon: None,
+            raw_ctrl: false,
         }
+    }
+    pub fn raw_ctrl(mut self) -> Self {
+        self.raw_ctrl = true;
+        self
     }
     pub fn kind(mut self, k: WinKind) -> Self {
         self.kind = k;
@@ -121,6 +129,10 @@ pub trait App {
     fn tick(&mut self, cx: &mut Cx) {}
     fn alert_result(&mut self, cx: &mut Cx, tag: &str, button: usize) {}
     fn file_result(&mut self, cx: &mut Cx, tag: &str, path: Option<PathBuf>) {}
+    /// The result of `Cx::ask_files` with `multiple` (empty when cancelled).
+    fn files_result(&mut self, cx: &mut Cx, tag: &str, paths: Vec<PathBuf>) {
+        self.file_result(cx, tag, paths.into_iter().next())
+    }
     /// The result of `Cx::ask_text` (None when cancelled).
     fn text_result(&mut self, cx: &mut Cx, tag: &str, text: Option<String>) {}
     /// Raw X events not consumed by the runtime (shell programs).
@@ -381,21 +393,20 @@ impl Cx {
     }
     /// Ask for a folder.
     pub fn ask_folder(&mut self, parent: Option<WinId>, tag: &str, dir: Option<PathBuf>) {
-        let d = crate::dialogs::FileDialog::new_folder(tag, dir);
-        let (w, h) = d.size();
-        let mut spec = WindowSpec::new("Choose a Folder", w, h).kind(WinKind::Dialog);
-        spec.transient_for = parent;
-        spec.pos = Some(self.centered(parent, w, h));
-        let win = self.open_window(spec);
-        self.modal = Some(win);
-        self.new_dialogs.push((win, Box::new(d)));
+        self.ask_files(parent, tag, crate::dialogs::FileOpts { dir, folder: true, ..Default::default() });
     }
 
     fn file_dialog(&mut self, parent: Option<WinId>, tag: &str, dir: Option<PathBuf>, save: Option<String>) {
-        let title = if save.is_some() { "Save" } else { "Open" };
-        let d = crate::dialogs::FileDialog::new(tag, dir, save);
+        self.ask_files(parent, tag, crate::dialogs::FileOpts { dir, save, ..Default::default() });
+    }
+
+    /// The general Open/Save/Choose dialog; the result goes to
+    /// `App::file_result` (or `files_result` with `multiple`).
+    pub fn ask_files(&mut self, parent: Option<WinId>, tag: &str, opts: crate::dialogs::FileOpts) {
+        let d = crate::dialogs::FileDialog::with(tag, opts);
+        let title = d.title();
         let (w, h) = d.size();
-        let mut spec = WindowSpec::new(title, w, h).kind(WinKind::Dialog);
+        let mut spec = WindowSpec::new(&title, w, h).kind(WinKind::Dialog).min(560, 340);
         spec.transient_for = parent;
         spec.pos = Some(self.centered(parent, w, h));
         let win = self.open_window(spec);
@@ -484,6 +495,11 @@ impl Cx {
 
     pub fn play_sound(&self, name: &str) {
         platinum::theme::play_sound(name);
+    }
+
+    /// A waker for `win`, to redraw it from another thread.
+    pub fn waker(&self, win: WinId) -> crate::x::Waker {
+        crate::x::Waker::new(win, self.x.atoms._NEOOS9_WAKE)
     }
 
     pub fn launch_self(&self, args: &[&str]) {
@@ -633,7 +649,7 @@ fn find_shortcut(items: &[MenuItem], key: char, shift: bool, alt: bool) -> Optio
         }
         let (s, a, k) = platinum::menu::parse_shortcut(&it.shortcut);
         let kc = k.chars().next().map(|c| c.to_ascii_lowercase());
-        if k.chars().count() == 1 && kc == Some(key) && s == shift && a == alt {
+        if k.chars().count() == 1 && kc == Some(key.to_ascii_lowercase()) && s == shift && a == alt {
             return Some(it.id.clone());
         }
     }
@@ -821,6 +837,7 @@ impl<A: App> Runtime<A> {
                 match o {
                     Outcome::Alert(tag, b) => self.app.alert_result(&mut self.cx, &tag, b),
                     Outcome::File(tag, p) => self.app.file_result(&mut self.cx, &tag, p),
+                    Outcome::Files(tag, p) => self.app.files_result(&mut self.cx, &tag, p),
                     Outcome::Text(tag, t) => self.app.text_result(&mut self.cx, &tag, t),
                 }
                 return;
@@ -1035,12 +1052,17 @@ impl<A: App> Runtime<A> {
                             match o {
                                 Outcome::Alert(t, b) => self.app.alert_result(&mut self.cx, &t, b),
                                 Outcome::File(t, p) => self.app.file_result(&mut self.cx, &t, p),
+                                Outcome::Files(t, _) => self.app.files_result(&mut self.cx, &t, vec![]),
                                 Outcome::Text(t, _) => self.app.text_result(&mut self.cx, &t, None),
                             }
                         }
                     } else if self.wins.contains_key(&e.window) {
                         self.app.close(&mut self.cx, e.window);
                         self.cx.redraw_all = true;
+                    }
+                } else if e.type_ == a._NEOOS9_WAKE {
+                    if self.wins.contains_key(&e.window) {
+                        self.cx.redraws.insert(e.window);
                     }
                 } else if e.type_ == a._NEOOS9_MENU_CMD {
                     if let Some(w) = self.wins.get(&e.window) {
@@ -1085,8 +1107,10 @@ impl<A: App> Runtime<A> {
         if !self.wins.contains_key(&win) {
             return;
         }
-        // ⌘-shortcuts go to the menus.
-        if ke.mods.cmd() && !self.dialogs.contains_key(&win) {
+        // ⌘-shortcuts go to the menus (in a terminal, only Ctrl+Shift or Super).
+        let raw = self.wins.get(&win).map(|w| w.spec.raw_ctrl).unwrap_or(false);
+        let shortcut = if raw { ke.mods.sup || (ke.mods.ctrl && ke.mods.shift) } else { ke.mods.cmd() };
+        if shortcut && !self.dialogs.contains_key(&win) {
             if let Key::Char(c) = ke.key {
                 let menus = self.wins.get(&win).map(|w| w.menus.clone()).unwrap_or_default();
                 // ⌘+ (shifted =, or the keypad) is ⌘= in menus, as on the Mac.
@@ -1096,6 +1120,8 @@ impl<A: App> Runtime<A> {
                     self.dispatch_menu(win, &id);
                     return;
                 }
+                // Unclaimed in a terminal: the terminal gets it.
+                if !raw {
                 // Standard editing keys for text fields even without menus.
                 let std_edit = match c {
                     'x' => Some("edit.cut"),
@@ -1120,6 +1146,7 @@ impl<A: App> Runtime<A> {
                         self.cx.redraw_all = true;
                     }
                     return;
+                }
                 }
             }
         }

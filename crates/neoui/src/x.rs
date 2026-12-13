@@ -32,7 +32,7 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _NEOOS9_MENUS, _NEOOS9_MENU_CMD, _NEOOS9_SETTINGS, _NEOOS9_FRAME_STYLE, _NEOOS9_APP_NAME, _NEOOS9_APP_ICON,
         _NEOOS9_HIDE_APP, _NEOOS9_HIDE_OTHERS, _NEOOS9_SHOW_ALL, _NEOOS9_SEEKER, _NEOOS9_OPEN, _NEOOS9_COMMAND,
-        _NEOOS9_HIDDEN_APPS, _NEOOS9_WM_CMD, _NEOOS9_MENUBAR,
+        _NEOOS9_HIDDEN_APPS, _NEOOS9_WM_CMD, _NEOOS9_MENUBAR, _NEOOS9_WAKE,
         _NEOOS9_CLIP,
     }
 }
@@ -538,5 +538,40 @@ pub fn keysym_char(sym: u32) -> Option<char> {
         0xFFBD => Some('='),
         0x20AC => Some('€'),
         _ => None,
+    }
+}
+
+/// Wakes a window from another thread (a reader or decoder thread): the
+/// window is redrawn soon. Wakes coalesce until the app calls `clear`.
+#[derive(Clone)]
+pub struct Waker {
+    conn: std::sync::Arc<std::sync::Mutex<Option<RustConnection>>>,
+    win: Window,
+    atom: Atom,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Waker {
+    pub fn new(win: Window, atom: Atom) -> Waker {
+        Waker { conn: Default::default(), win, atom, pending: Default::default() }
+    }
+    pub fn wake(&self) {
+        use std::sync::atomic::Ordering;
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut g = self.conn.lock().unwrap();
+        if g.is_none() {
+            *g = x11rb::connect(None).ok().map(|(c, _)| c);
+        }
+        if let Some(c) = g.as_ref() {
+            let ev = ClientMessageEvent::new(32, self.win, self.atom, [0u32; 5]);
+            let _ = c.send_event(false, self.win, EventMask::NO_EVENT, ev);
+            let _ = c.flush();
+        }
+    }
+    /// Call when handling the wake (before reading the shared state).
+    pub fn clear(&self) {
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
     }
 }

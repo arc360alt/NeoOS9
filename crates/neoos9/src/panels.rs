@@ -24,21 +24,23 @@ enum Kind {
     Network,
     MenuOptions,
     ControlStrip,
+    DefaultApps,
 }
 
 const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("appearance", Kind::Appearance, 480, 380),
     ("datetime", Kind::DateTime, 420, 330),
-    ("general", Kind::General, 440, 330),
+    ("general", Kind::General, 440, 392),
     ("keyboard", Kind::Keyboard, 380, 250),
     ("mouse", Kind::Mouse, 380, 270),
     ("monitors", Kind::Monitors, 440, 300),
-    ("sound", Kind::Sound, 420, 420),
+    ("sound", Kind::Sound, 420, 462),
     ("energy", Kind::Energy, 400, 220),
     ("startup", Kind::Startup, 460, 380),
     ("network", Kind::Network, 460, 320),
     ("menu", Kind::MenuOptions, 420, 340),
-    ("controlstrip", Kind::ControlStrip, 420, 344),
+    ("controlstrip", Kind::ControlStrip, 420, 396),
+    ("defaultapps", Kind::DefaultApps, 460, 484),
 ];
 
 pub(crate) struct XrandrOutput {
@@ -68,7 +70,7 @@ pub struct Panel {
     time_field: TextBuf,
     // General
     disk_name: TextBuf,
-    terminal: TextBuf,
+    term_shell: TextBuf,
     // Mouse
     dbl_flash: Option<std::time::Instant>,
     // Monitors
@@ -92,6 +94,10 @@ pub struct Panel {
     net_rows: Vec<(String, String)>,
     status: String,
     download: Option<std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
+    // Default apps: per role, the choices (setting value, label).
+    role_opts: Vec<Vec<(String, String)>>,
+    /// Terminal fonts: (setting value, label).
+    font_opts: Vec<(String, String)>,
 }
 
 pub fn run(args: Vec<String>) {
@@ -122,7 +128,7 @@ pub fn run(args: Vec<String>) {
             date_field: TextBuf::new(""),
             time_field: TextBuf::new(""),
             disk_name: TextBuf::new(s.str_or("disk-name", "NeoOS HD")),
-            terminal: TextBuf::new(s.str_or("terminal", "")),
+            term_shell: TextBuf::new(s.str_or("terminal-shell", "")),
             dbl_flash: None,
             outputs: vec![],
             out_sel: 0,
@@ -141,6 +147,8 @@ pub fn run(args: Vec<String>) {
             net_rows: vec![],
             status: String::new(),
             download: None,
+            role_opts: vec![],
+            font_opts: vec![],
         };
         p.load(cx);
         p
@@ -288,6 +296,25 @@ fn wallpaper_modes() -> [(&'static str, &'static str); 5] {
 impl Panel {
     fn load(&mut self, cx: &mut Cx) {
         match self.kind {
+            Kind::DefaultApps => {
+                self.font_opts = vec![(String::new(), "NeoOS (default)".into()), ("::mono".into(), "Monospace (system default)".into())];
+                self.font_opts.extend(font::families().into_iter().map(|f| (f.clone(), f)));
+                self.role_opts = xdg::ROLES
+                    .iter()
+                    .map(|r| {
+                        let mut v = vec![];
+                        if let Some((_, name)) = r.builtin {
+                            v.push(("builtin".to_string(), format!("{name} (NeoOS)")));
+                        }
+                        v.push(("system".to_string(), "System Default".to_string()));
+                        for e in xdg::role_candidates(r) {
+                            v.push((e.id.clone(), e.name.clone()));
+                        }
+                        v
+                    })
+                    .collect();
+                let _ = cx;
+            }
             Kind::Appearance => {
                 self.patterns = theme::all_patterns();
                 let cur = cx.settings.pattern_id().to_string();
@@ -527,7 +554,13 @@ impl Panel {
                 ui.small(px + 236, by + 4, &font::views().truncate(&wall, pane.w - 270));
                 if ui.button(Rect::new(px + 176, by + 14, 110, 20), "Choose Picture…") {
                     let dir = [theme::home().join("Pictures"), PathBuf::from("/usr/share/backgrounds"), PathBuf::from("/usr/share/wallpapers")].into_iter().find(|p| p.is_dir());
-                    ui.cx.ask_open(Some(self.win), "wallpaper", dir);
+                    let opts = neoui::FileOpts {
+                        title: "Choose a Desktop Picture".into(),
+                        dir,
+                        filters: vec![("Pictures".into(), ["*.png", "*.jpg", "*.jpeg", "*.svg", "*.gif", "*.webp", "*.bmp"].iter().map(|s| s.to_string()).collect()), ("All Files".into(), vec!["*".into()])],
+                        ..Default::default()
+                    };
+                    ui.cx.ask_files(Some(self.win), "wallpaper", opts);
                 }
                 if ui.button_ex(Rect::new(px + 294, by + 14, 80, 20), "Remove", false, s.wallpaper().is_some()) {
                     change_settings(ui.cx, |s| s.set("wallpaper", ""));
@@ -655,8 +688,8 @@ impl Panel {
     fn general(&mut self, ui: &mut Ui) {
         let w = ui.w;
         let s = ui.cx.settings.clone();
-        ui.group(Rect::new(12, 12, w - 24, 92), "Desktop");
-        let opts = [("desktop-icons", "Show disks and folders on the desktop", true), ("seeker-restore-windows", "Reopen Seeker windows when you log in", true), ("open-text-in-scribe", "Open text files in Scribe", true)];
+        ui.group(Rect::new(12, 12, w - 24, 98), "Desktop");
+        let opts = [("desktop-icons", "Show disks and folders on the desktop", true), ("seeker-restore-windows", "Reopen Seeker windows when you log in", true), ("desktop-disks-folder", "Keep external disks in an “External Disks” folder", false)];
         for (i, (k, label, def)) in opts.iter().enumerate() {
             let mut v = s.bool_or(k, *def);
             if ui.checkbox(26, 32 + i as i32 * 22, label, &mut v) {
@@ -682,20 +715,27 @@ impl Panel {
             let v = [0, 1, 3][sel_mb];
             change_settings(ui.cx, |s| s.set("menu-blinks", &v.to_string()));
         }
-        ui.group(Rect::new(12, 216, w - 24, ui.h - 228), "Names & Programs");
-        ui.small(26, 246, "Startup disk name:");
-        let r = ui.text_field(Rect::new(140, 232, w - 166, 22), &mut self.disk_name);
+        ui.group(Rect::new(12, 216, w - 24, 52), "Menu Bar");
+        ui.label(26, 250, "Size:");
+        let sizes: Vec<&str> = platinum::menu::BAR_SIZES.iter().map(|x| x.1).collect();
+        let mut bs = platinum::menu::BAR_SIZES.iter().position(|x| x.0 == s.str_or("menubar-size", "small")).unwrap_or(0);
+        if ui.popup_str(Rect::new(70, 236, 120, 20), &sizes, &mut bs) {
+            let id = platinum::menu::BAR_SIZES[bs].0;
+            change_settings(ui.cx, |s| s.set("menubar-size", id));
+        }
+        ui.small(206, 250, "The height of the menu bar and its icons.");
+        let y = 62;
+        ui.group(Rect::new(12, 216 + y, w - 24, ui.h - 228 - y), "Names & Programs");
+        ui.small(26, 246 + y, "Startup disk name:");
+        let r = ui.text_field(Rect::new(140, 232 + y, w - 166, 22), &mut self.disk_name);
         if r.changed {
             let v = self.disk_name.text.clone();
             change_settings(ui.cx, |s| s.set("disk-name", &v));
         }
-        ui.small(26, 276, "Terminal program:");
-        let r = ui.text_field(Rect::new(140, 262, w - 166, 22), &mut self.terminal);
-        if r.changed {
-            let v = self.terminal.text.clone();
-            change_settings(ui.cx, |s| s.set("terminal", &v));
+        ui.small(26, 276 + y, "Web browser, terminal, editor and media player:");
+        if ui.button(Rect::new(w - 146, 262 + y, 120, 20), "Default Apps…") {
+            catalog::launch("panel:defaultapps");
         }
-        ui.small(140, 298, "Leave empty to find one automatically.");
     }
 
     fn keyboard(&mut self, ui: &mut Ui) {
@@ -901,7 +941,19 @@ impl Panel {
                 platinum::sound::configure(&ui.cx.settings);
             }
         }
-        let by = y + if w > 300 { 78 } else { 120 };
+        // How loud the sounds play, apart from the system volume.
+        let sy = y + 32 + if w > 300 { 2 * 22 } else { 4 * 22 };
+        ui.label(x, sy + 14, "Volume:");
+        let mut lv = (s.int_or("sound-effects-volume", 100) / 10).clamp(0, 10) as i32;
+        if ui.slider(x + 64, sy, w - 64, 11, &mut lv) {
+            change_settings(ui.cx, |s| s.set("sound-effects-volume", lv * 10));
+            platinum::sound::configure(&ui.cx.settings);
+        }
+        // Play a sample at the new level when the thumb is let go.
+        if ui.released() && Rect::new(x + 64, sy, w - 64, 24).contains(ui.mouse().0, ui.mouse().1) {
+            platinum::sound::ui(platinum::sound::Ui::MenuSelect);
+        }
+        let by = sy + 40;
         let installed = platinum::sound::track_dir().is_some();
         let busy = self.download.as_ref().map(|d| d.lock().unwrap().is_none()).unwrap_or(false);
         if let Some(d) = &self.download {
@@ -974,11 +1026,57 @@ impl Panel {
         }
     }
 
+    fn default_apps(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        ui.group(Rect::new(12, 12, w - 24, 316), "Open With");
+        ui.small(26, 40, "The programs NeoOS uses for each kind of thing. Other programs");
+        ui.small(26, 53, "follow these choices too while you're using NeoOS.");
+        let f = font::system();
+        let mut changed = None;
+        for (k, r) in xdg::ROLES.iter().enumerate() {
+            let y = 68 + k as i32 * 32;
+            let opts = &self.role_opts[k];
+            let cur = xdg::role_setting(&s, r);
+            let mut sel = opts.iter().position(|o| o.0 == cur).unwrap_or(0);
+            let lw = f.width(&format!("{}:", r.label));
+            ui.label(150 - lw, y + 14, &format!("{}:", r.label));
+            let labels: Vec<&str> = opts.iter().map(|o| o.1.as_str()).collect();
+            if ui.popup_str(Rect::new(158, y, w - 184, 20), &labels, &mut sel) {
+                changed = Some((r.key, opts[sel].0.clone()));
+            }
+        }
+        if let Some((key, v)) = changed {
+            change_settings(ui.cx, |s| s.set(key, &v));
+            xdg::write_default_apps();
+        }
+        ui.group(Rect::new(12, 340, w - 24, ui.h - 352), "Terminal");
+        let lw = f.width("Startup command:");
+        ui.label(150 - lw, 374, "Startup command:");
+        if ui.text_field(Rect::new(158, 360, w - 184, 22), &mut self.term_shell).changed {
+            let v = self.term_shell.text.trim().to_string();
+            change_settings(ui.cx, |s| s.set("terminal-shell", &v));
+        }
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        ui.small(158, 398, &format!("Leave blank for your login shell ({shell})."));
+        ui.small(158, 411, "Examples: zsh, fish, bash --login, tmux new -A");
+        let lw = f.width("Font:");
+        ui.label(150 - lw, 444, "Font:");
+        let cur = s.str_or("terminal-font", "");
+        let mut sel = self.font_opts.iter().position(|o| o.0 == cur).unwrap_or(0);
+        let labels: Vec<&str> = self.font_opts.iter().map(|o| o.1.as_str()).collect();
+        if ui.popup_str(Rect::new(158, 430, w - 184, 20), &labels, &mut sel) {
+            let v = self.font_opts[sel].0.clone();
+            change_settings(ui.cx, |s| s.set("terminal-font", &v));
+        }
+        ui.small(158, 466, "Change the size in the Terminal's View menu.");
+    }
+
     fn control_strip(&mut self, ui: &mut Ui) {
         let w = ui.w;
         let s = ui.cx.settings.clone();
         let shown = s.bool_or("control-strip", true);
-        ui.group(Rect::new(12, 12, w - 24, 104), "Control Strip");
+        ui.group(Rect::new(12, 12, w - 24, 156), "Control Strip");
         let mut sel = if shown { 0 } else { 1 };
         if ui.radio_group(26, 32, 22, &["Show Control Strip", "Hide Control Strip"], &mut sel) {
             change_settings(ui.cx, |s| s.set_bool("control-strip", sel == 0));
@@ -988,15 +1086,31 @@ impl Panel {
         if ui.popup_str(Rect::new(250, 32, w - 280, 20), &["Left", "Right"], &mut side) {
             change_settings(ui.cx, |s| s.set("control-strip-side", if side == 1 { "right" } else { "left" }));
         }
-        ui.small(26, 92, "Click the strip's tab to tuck it away. Drag the tab");
-        ui.small(26, 105, "to move the strip up, down or to the other side.");
-        ui.group(Rect::new(12, 128, w - 24, 112), "Modules");
+        let sizes: Vec<&str> = crate::strip::SIZES.iter().map(|x| x.1).collect();
+        let mut sz = crate::strip::SIZES.iter().position(|x| x.0 == s.str_or("control-strip-size", "small")).unwrap_or(0);
+        ui.label(210, 72, "Size:");
+        if ui.popup_str(Rect::new(250, 58, w - 280, 20), &sizes, &mut sz) {
+            let id = crate::strip::SIZES[sz].0;
+            change_settings(ui.cx, |s| s.set("control-strip-size", id));
+        }
+        let layers: Vec<&str> = crate::strip::LAYERS.iter().map(|x| x.1).collect();
+        let mut ly = crate::strip::LAYERS.iter().position(|x| x.0 == s.str_or("control-strip-layer", "above")).unwrap_or(0);
+        ui.label(26, 98, "Position:");
+        if ui.popup_str(Rect::new(96, 84, w - 126, 20), &layers, &mut ly) {
+            let id = crate::strip::LAYERS[ly].0;
+            change_settings(ui.cx, |s| s.set("control-strip-layer", id));
+        }
+        ui.small(26, 124, "Click the strip's tab to tuck it away; drag the tab to move");
+        ui.small(26, 137, "it up, down or to the other side. A hidden strip comes back");
+        ui.small(26, 150, "when the pointer touches the screen's edge beside it.");
+        let y = 52;
+        ui.group(Rect::new(12, 128 + y, w - 24, 112), "Modules");
         let off: Vec<String> = s.str_or("control-strip-off", "").split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         for (i, (m, id, label)) in crate::strip::ALL.iter().enumerate() {
             let (col, row) = (i as i32 % 2, i as i32 / 2);
             let avail = m.available();
             let mut v = avail && !off.iter().any(|o| o == id);
-            if ui.checkbox_ex(26 + col * 190, 148 + row * 24, label, &mut v, avail && shown) {
+            if ui.checkbox_ex(26 + col * 190, 148 + y + row * 24, label, &mut v, avail && shown) {
                 let mut off = off.clone();
                 off.retain(|o| o != id);
                 if !v {
@@ -1006,10 +1120,10 @@ impl Panel {
                 change_settings(ui.cx, |s| s.set("control-strip-off", &joined));
             }
         }
-        ui.group(Rect::new(12, 252, w - 24, 80), "System Tray");
-        ui.small(26, 274, "Status icons from your applications appear in:");
+        ui.group(Rect::new(12, 252 + y, w - 24, 80), "System Tray");
+        ui.small(26, 274 + y, "Status icons from your applications appear in:");
         let mut loc = if s.str_or("tray-location", "auto") == "menubar" || !shown { 1 } else { 0 };
-        if ui.radio_group(26, 284, 22, &["The Control Strip", "The menu bar, beside the clock"], &mut loc) {
+        if ui.radio_group(26, 284 + y, 22, &["The Control Strip", "The menu bar, beside the clock"], &mut loc) {
             if loc == 0 && !shown {
                 change_settings(ui.cx, |s| {
                     s.set("tray-location", "auto");
@@ -1153,8 +1267,10 @@ impl App for Panel {
             Kind::Network => self.network(ui),
             Kind::MenuOptions => self.menu_options(ui),
             Kind::ControlStrip => self.control_strip(ui),
+            Kind::DefaultApps => self.default_apps(ui),
         }
     }
+
 
     fn tick(&mut self, cx: &mut Cx) {
         if self.kind == Kind::DateTime {

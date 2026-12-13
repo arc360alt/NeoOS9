@@ -36,6 +36,8 @@ pub enum Loc {
     Panels,
     Trash,
     Desktop,
+    /// The "External Disks" folder on the desktop.
+    Disks,
 }
 
 impl Loc {
@@ -46,6 +48,7 @@ impl Loc {
             Loc::Panels => "panels".into(),
             Loc::Trash => "trash".into(),
             Loc::Desktop => "desktop".into(),
+            Loc::Disks => "disks".into(),
         }
     }
     fn parse(s: &str) -> Option<Loc> {
@@ -54,6 +57,7 @@ impl Loc {
             "panels" => Loc::Panels,
             "trash" => Loc::Trash,
             "desktop" => Loc::Desktop,
+            "disks" => Loc::Disks,
             _ => Loc::Dir(PathBuf::from(s.strip_prefix("dir:")?)),
         })
     }
@@ -67,6 +71,14 @@ impl Loc {
         }
     }
     fn title(&self) -> String {
+        let t = self.base_title();
+        if is_admin() {
+            format!("{t} (Admin)")
+        } else {
+            t
+        }
+    }
+    fn base_title(&self) -> String {
         match self {
             Loc::Dir(p) => {
                 if p == Path::new("/") {
@@ -79,8 +91,42 @@ impl Loc {
             Loc::Panels => "Control Panels".into(),
             Loc::Trash => "Trash".into(),
             Loc::Desktop => "Desktop".into(),
+            Loc::Disks => DISKS_NAME.into(),
         }
     }
+}
+
+const DISKS_NAME: &str = "External Disks";
+
+/// Whether external disks go in the External Disks folder instead of loose
+/// on the desktop.
+fn disks_folder() -> bool {
+    platinum::Settings::load().bool_or("desktop-disks-folder", false)
+}
+
+/// Where desktop icons start: just below the menu bar.
+static DESK_TOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(26);
+
+/// Running as root for Open as Administrator (`seeker --admin`).
+static ADMIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_admin() -> bool {
+    ADMIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// "Snap to Grid": icons dropped in icon views settle on the grid.
+fn snap_to_grid() -> bool {
+    platinum::Settings::load().bool_or("snap-to-grid", false)
+}
+
+fn desk_top() -> i32 {
+    DESK_TOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Follow the menu bar's size; true when it changed.
+fn set_desk_top(s: &platinum::Settings) -> bool {
+    let top = platinum::menu::bar_dims_for(s).h + 6;
+    DESK_TOP.swap(top, std::sync::atomic::Ordering::Relaxed) != top
 }
 
 fn desktop_dir() -> PathBuf {
@@ -124,7 +170,7 @@ impl Item {
     fn path(&self) -> Option<&Path> {
         match &self.target {
             Target::Path(p) => Some(p),
-            Target::Volume(v) => Some(&v.mount),
+            Target::Volume(v) if v.mounted => Some(&v.mount),
             _ => None,
         }
     }
@@ -132,7 +178,7 @@ impl Item {
     fn drop_dir(&self) -> Option<PathBuf> {
         match &self.target {
             Target::Path(p) if self.is_dir => Some(p.clone()),
-            Target::Volume(v) => Some(v.mount.clone()),
+            Target::Volume(v) if v.mounted => Some(v.mount.clone()),
             Target::Loc(Loc::Trash) => Some(fsops::trash_files()),
             Target::Loc(l) => l.dir(),
             _ => None,
@@ -194,6 +240,15 @@ fn item_for_path(p: &Path, name: &str, apps: &[DesktopEntry]) -> Item {
     Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir, size, mtime, kind, icon32, icon16, alias }
 }
 
+/// Turn a file's execute permission on (for everyone who can read it) or off.
+fn set_executable(p: &Path, on: bool) -> std::io::Result<()> {
+    let md = std::fs::metadata(p)?;
+    let mut perm = md.permissions();
+    let m = perm.mode();
+    perm.set_mode(if on { m | ((m & 0o444) >> 2) | 0o100 } else { m & !0o111 });
+    std::fs::set_permissions(p, perm)
+}
+
 fn special(key: &str, name: &str, target: Target, icon: &str) -> Item {
     let is_dir = matches!(target, Target::Loc(_) | Target::Volume(_));
     Item {
@@ -218,8 +273,14 @@ fn volume_item(v: &Volume) -> Item {
     } else {
         "disk"
     };
-    let mut it = special(&format!("::vol:{}", v.mount.display()), &v.name, Target::Volume(v.clone()), icon);
+    let key = if v.mounted { format!("::vol:{}", v.mount.display()) } else { format!("::vol:dev:{}", v.device) };
+    let mut it = special(&key, &v.name, Target::Volume(v.clone()), icon);
     it.kind = "disk".into();
+    if !v.mounted {
+        it.kind = "disk (not mounted: open it to mount)".into();
+        it.icon32 = it.icon32.faded();
+        it.icon16 = it.icon16.faded();
+    }
     it
 }
 
@@ -261,9 +322,18 @@ fn load_loc(loc: &Loc, show_hidden: bool, apps: &[DesktopEntry]) -> Vec<Item> {
                 v.push(it);
             }
         }
+        Loc::Disks => {
+            for vol in fsops::volumes().iter().filter(|v| v.removable) {
+                v.push(volume_item(vol));
+            }
+        }
         Loc::Desktop => {
-            for vol in fsops::volumes() {
-                v.push(volume_item(&vol));
+            let grouped = disks_folder();
+            for vol in fsops::volumes().iter().filter(|v| !(grouped && v.removable)) {
+                v.push(volume_item(vol));
+            }
+            if grouped {
+                v.push(special("::disks", DISKS_NAME, Target::Loc(Loc::Disks), "sf-device-drivers"));
             }
             let home = platinum::theme::home();
             let mut h = item_for_path(&home, "Home", apps);
@@ -360,6 +430,7 @@ struct InfoWin {
     name: TextBuf,
     size: Arc<Mutex<Option<(u64, u64)>>>,
     locked: bool,
+    exec: bool,
 }
 
 struct FindWin {
@@ -392,6 +463,10 @@ pub struct Seeker {
     positions: HashMap<String, HashMap<String, (i32, i32)>>,
     last_scan: Instant,
     mounts_sig: String,
+    /// Cheap check for plugged-in or mounted disks (mount table, block devices).
+    mounts_key: u64,
+    /// Disks being mounted in the background: (name, result) when done.
+    mounting: Arc<Mutex<Vec<(String, Option<Result<PathBuf, String>>)>>>,
     trash_full: bool,
 }
 
@@ -442,6 +517,9 @@ impl Seeker {
     }
 
     fn save_state(&mut self, cx: &Cx) {
+        if is_admin() {
+            return;
+        }
         for f in &self.folders {
             if f.desktop {
                 continue;
@@ -494,15 +572,29 @@ pub fn deliver(paths: &[String]) -> bool {
 
 pub fn run(args: Vec<String>) {
     let paths: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).map(|a| std::fs::canonicalize(a).map(|p| p.to_string_lossy().to_string()).unwrap_or(a.clone())).collect();
-    if deliver(&paths) {
+    let admin = args.iter().any(|a| a == "--admin");
+    if admin {
+        // A separate Seeker for root: just the folders asked for, no desktop,
+        // and its own settings folder seeded with the user's (so it looks the
+        // same but never writes root-owned files into their home).
+        ADMIN.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(user) = std::env::var_os("NEOOS9_USER_CONFIG") {
+            let src = PathBuf::from(user).join("neoos9/settings.conf");
+            let dst = platinum::theme::config_dir().join("neoos9");
+            let _ = std::fs::create_dir_all(&dst);
+            let _ = std::fs::copy(src, dst.join("settings.conf"));
+        }
+    } else if deliver(&paths) {
         return;
     }
     neoui::run("Seeker", "NeoOS9-Seeker", Some(icons::logo(32)), move |cx| {
         let x = cx.x.clone();
         let owner = x.conn.generate_id().unwrap();
         let _ = x.conn.create_window(0, owner, x.root, -10, -10, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE));
-        let _ = x.conn.set_selection_owner(owner, x.atoms._NEOOS9_SEEKER, x11rb::CURRENT_TIME);
-        let _ = x.conn.change_window_attributes(x.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
+        if !admin {
+            let _ = x.conn.set_selection_owner(owner, x.atoms._NEOOS9_SEEKER, x11rb::CURRENT_TIME);
+            let _ = x.conn.change_window_attributes(x.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
+        }
         let mut s = Seeker {
             folders: vec![],
             infos: vec![],
@@ -512,20 +604,24 @@ pub fn run(args: Vec<String>) {
             apps: vec![],
             clip_files: vec![],
             bg: None,
-            show_hidden: cx.settings.bool_or("show-hidden", false),
+            show_hidden: { set_desk_top(&cx.settings); cx.settings.bool_or("show-hidden", false) },
             win_state: HashMap::new(),
             positions: HashMap::new(),
             last_scan: Instant::now(),
             mounts_sig: String::new(),
+            mounts_key: 0,
+            mounting: Arc::new(Mutex::new(vec![])),
             trash_full: fsops::trash_count() > 0,
         };
         let reopen = s.load_state();
         s.mounts_sig = mounts_sig();
         let (sw, sh) = x.screen_size();
         let (sw, sh) = (sw / cx.scale, sh / cx.scale);
-        let id = cx.open_window(WindowSpec::new("Desktop", sw, sh).kind(WinKind::Desktop).at(0, 0).bg(gray(6)));
-        s.add_folder(cx, id, Loc::Desktop, true);
-        if cx.settings.bool_or("seeker-restore-windows", true) {
+        if !admin {
+            let id = cx.open_window(WindowSpec::new("Desktop", sw, sh).kind(WinKind::Desktop).at(0, 0).bg(gray(6)));
+            s.add_folder(cx, id, Loc::Desktop, true);
+        }
+        if !admin && cx.settings.bool_or("seeker-restore-windows", true) {
             for l in reopen {
                 if matches!(&l, Loc::Dir(p) if !p.exists()) {
                     continue;
@@ -542,7 +638,21 @@ pub fn run(args: Vec<String>) {
 }
 
 fn mounts_sig() -> String {
-    fsops::volumes().iter().map(|v| v.mount.display().to_string()).collect::<Vec<_>>().join("|")
+    fsops::volumes().iter().map(|v| if v.mounted { v.mount.display().to_string() } else { v.device.clone() }).collect::<Vec<_>>().join("|")
+}
+
+/// Changes when something is mounted or a disk is plugged in, without
+/// running anything.
+fn mounts_key() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().hash(&mut h);
+    if let Ok(rd) = std::fs::read_dir("/sys/class/block") {
+        let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names.hash(&mut h);
+    }
+    h.finish()
 }
 
 impl Seeker {
@@ -635,6 +745,8 @@ impl Seeker {
                     self.open_loc(cx, Loc::Dir(real));
                 } else if fsops::trash_files().starts_with(p.parent().unwrap_or(Path::new(""))) && p.starts_with(fsops::trash_files()) {
                     cx.alert(None, "info", "note", &format!("“{}” is in the Trash.", it.name), "To use it, drag it out of the Trash first, or choose Put Away from the File menu.", &["OK"]);
+                } else if xdg::is_program(p) && !xdg::is_executable(p) {
+                    cx.alert(None, &format!("allowrun:{}", p.display()), "caution", &format!("“{}” is a program, but it isn't allowed to run.", it.name), "Allow it to run only if you trust where it came from. You can change this later in Get Info.", &["Allow and Open", "Cancel"]);
                 } else {
                     snd(Snd::Launch);
                     xdg::open_file(p);
@@ -649,7 +761,24 @@ impl Seeker {
                 snd(Snd::Launch);
                 catalog::launch(id)
             }
-            Target::Volume(v) => self.open_loc(cx, Loc::Dir(v.mount.clone())),
+            Target::Volume(v) if v.mounted => self.open_loc(cx, Loc::Dir(v.mount.clone())),
+            Target::Volume(v) => {
+                // Mount it in the background, then open it.
+                let mut g = self.mounting.lock().unwrap();
+                if g.iter().any(|(n, r)| n == &v.name && r.is_none()) {
+                    return;
+                }
+                g.push((v.name.clone(), None));
+                drop(g);
+                let (list, v) = (self.mounting.clone(), v.clone());
+                std::thread::spawn(move || {
+                    let r = fsops::mount(&v);
+                    if let Some(e) = list.lock().unwrap().iter_mut().find(|(n, r)| n == &v.name && r.is_none()) {
+                        e.1 = Some(r);
+                    }
+                });
+                cx.set_timer(150);
+            }
         }
     }
 
@@ -680,9 +809,10 @@ impl Seeker {
         }
         let locked = it.path().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.permissions().mode() & 0o200 == 0).unwrap_or(false);
         let n = self.infos.len() as i32;
-        let id = cx.open_window(WindowSpec::new(&format!("{} Info", it.name), 300, 330).fixed().at(160 + n * 20, 80 + n * 20));
+        let id = cx.open_window(WindowSpec::new(&format!("{} Info", it.name), 340, 330).fixed().at(160 + n * 20, 80 + n * 20));
         cx.set_timer(300);
-        self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked });
+        let exec = it.path().map(xdg::is_executable).unwrap_or(false);
+        self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked, exec });
     }
 
     fn open_find(&mut self, cx: &mut Cx) {
@@ -877,6 +1007,10 @@ impl Seeker {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 f.pos.insert(name, (lx + sx - CELL_W / 2 + k as i32 * 12, ly + sy - 20 + k as i32 * 12));
             }
+            if snap_to_grid() && f.view == View::Icons {
+                let names: Vec<String> = paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
+                f.snap(&names);
+            }
         }
         self.start_transfer(cx, paths, dir, copy);
     }
@@ -1016,13 +1150,17 @@ impl Seeker {
             "s.disk" => self.open_loc(cx, Loc::Dir(PathBuf::from("/"))),
             "s.desktop_folder" => self.open_loc(cx, Loc::Dir(desktop_dir())),
             "s.trash_window" => self.open_loc(cx, Loc::Trash),
-            "s.terminal_here" => {
-                let mut t = xdg::terminal_command();
-                if t.last().map(|s| s == "-e" || s == "--").unwrap_or(false) {
-                    t.pop();
+            "s.admin" => {
+                // The selected folder, or this window's.
+                let dir = sel.iter().find(|i| i.is_dir).and_then(|i| i.path().map(|p| p.to_path_buf())).or(cur_dir);
+                if let Some(d) = dir {
+                    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+                    let _ = xdg::spawn(&[exe, "admin".into(), d.to_string_lossy().to_string()], None);
                 }
+            }
+            "s.terminal_here" => {
                 let dir = cur_dir.unwrap_or_else(platinum::theme::home);
-                let _ = xdg::spawn(&t, dir.to_str());
+                xdg::open_terminal_in(Some(&dir));
             }
             "s.view_icons" | "s.view_list" => {
                 if let Some(i) = self.folder_idx(win) {
@@ -1045,6 +1183,19 @@ impl Seeker {
                         f.pos.clear();
                     }
                     self.save_state(cx);
+                }
+            }
+            "s.snap" => {
+                let on = !snap_to_grid();
+                crate::apps::change_settings(cx, |s| s.set_bool("snap-to-grid", on));
+                if on {
+                    // Line everything up now, as Clean Up would.
+                    for f in self.folders.iter_mut().filter(|f| f.view == View::Icons) {
+                        let keys: Vec<String> = f.items.iter().filter(|i| !(f.desktop && i.key == "::trash")).map(|i| i.key.clone()).collect();
+                        f.snap(&keys);
+                    }
+                    self.save_state(cx);
+                    cx.redraw_all();
                 }
             }
             "s.clean_up" => {
@@ -1124,6 +1275,10 @@ impl Seeker {
             v.push(MenuItem::new("s.duplicate", "Duplicate").enabled(movable && !in_trash));
             v.push(MenuItem::new("s.alias", "Make Alias").enabled(movable && !in_trash));
             v.push(MenuItem::new("s.copy_paths", "Copy"));
+            if !is_admin() && sel.len() == 1 && sel[0].is_dir && sel[0].path().is_some() {
+                v.push(MenuItem::sep());
+                v.push(MenuItem::new("s.admin", "Open as Administrator…"));
+            }
             if vol {
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new("s.eject", "Eject"));
@@ -1139,6 +1294,7 @@ impl Seeker {
                 MenuItem::new("edit.paste", "Paste").enabled(!self.clip_files.is_empty() && f.loc.dir().is_some()),
                 MenuItem::sep(),
                 MenuItem::new("s.clean_up", "Clean Up"),
+                MenuItem::new("s.snap", "Snap to Grid").checked(snap_to_grid()),
                 MenuItem::new("", "Arrange").sub(vec![
                     MenuItem::new("s.sort_name", "by Name").checked(f.sort == Sort::Name),
                     MenuItem::new("s.sort_date", "by Date Modified").checked(f.sort == Sort::Date),
@@ -1148,6 +1304,9 @@ impl Seeker {
                 MenuItem::sep(),
                 MenuItem::new("s.terminal_here", "Open Terminal Here").enabled(f.loc.dir().is_some()),
             ];
+            if !is_admin() && !f.desktop && f.loc.dir().is_some() {
+                v.push(MenuItem::new("s.admin", "Open as Administrator…"));
+            }
             if f.desktop {
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new("s.change_desktop", "Change Desktop Background…"));
@@ -1176,7 +1335,13 @@ impl Seeker {
     }
 
     fn check_changes(&mut self, cx: &mut Cx) {
-        let sig = mounts_sig();
+        let key = mounts_key();
+        let sig = if key != self.mounts_key {
+            self.mounts_key = key;
+            mounts_sig()
+        } else {
+            self.mounts_sig.clone()
+        };
         let tf = fsops::trash_count() > 0;
         let mut desk_dirty = false;
         if sig != self.mounts_sig || tf != self.trash_full {
@@ -1190,7 +1355,7 @@ impl Seeker {
         let apps = self.apps.clone();
         for f in self.folders.iter_mut() {
             let stamp = f.loc.dir().and_then(|d| std::fs::metadata(d).ok()).and_then(|m| m.modified().ok());
-            let dirty = stamp != f.stamp || (f.desktop && desk_dirty) || (f.loc == Loc::Trash && desk_dirty);
+            let dirty = stamp != f.stamp || (f.desktop && desk_dirty) || (matches!(f.loc, Loc::Trash | Loc::Disks) && desk_dirty);
             let child_dirty = f.expanded.iter().any(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).map(|_| false).unwrap_or(true));
             if dirty || child_dirty {
                 if f.rename.is_none() {
@@ -1288,10 +1453,10 @@ impl Folder {
     /// Grid slots: desktop fills columns from the right, windows rows.
     fn slot(&self, n: i32, cw: i32, ch: i32) -> (i32, i32) {
         if self.desktop {
-            let rows = ((ch - 30 - 70) / CELL_H).max(1);
+            let rows = ((ch - desk_top() - 4 - 70) / CELL_H).max(1);
             let col = n / rows;
             let row = n % rows;
-            (cw - CELL_W - 6 - col * CELL_W, 26 + row * CELL_H)
+            (cw - CELL_W - 6 - col * CELL_W, desk_top() + row * CELL_H)
         } else {
             let cols = ((cw - 8) / CELL_W).max(1);
             (6 + (n % cols) * CELL_W, 6 + (n / cols) * CELL_H)
@@ -1331,8 +1496,63 @@ impl Folder {
         self.pos.get(k)
     }
 
+    /// After a drag: with Snap to Grid on, moved icons settle into the
+    /// nearest free grid cells.
     fn fix_overlaps(&mut self, moved: &[String]) {
-        let _ = moved;
+        if snap_to_grid() {
+            self.snap(moved);
+        }
+    }
+
+    /// Put each of `keys` in the free grid cell nearest to where it is.
+    fn snap(&mut self, keys: &[String]) {
+        let (w, h) = self.size;
+        let cr = self.content_rect(w, h);
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() < CELL_W - 10 && (a.1 - b.1).abs() < CELL_H - 10;
+        let mut taken: Vec<(i32, i32)> = self.items.iter().filter(|i| !keys.contains(&i.key)).filter_map(|i| self.pos.get(&i.key).copied()).collect();
+        for k in keys {
+            let Some(&p) = self.pos.get(k) else { continue };
+            let mut best: Option<(i32, (i32, i32))> = None;
+            for n in 0..3000 {
+                let sl = self.slot(n, cr.w, cr.h);
+                if taken.iter().any(|&t| near(t, sl)) {
+                    continue;
+                }
+                let d = (sl.0 - p.0).abs() + (sl.1 - p.1).abs();
+                if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, sl));
+                }
+            }
+            if let Some((_, sl)) = best {
+                taken.push(sl);
+                self.pos.insert(k.clone(), sl);
+            }
+        }
+    }
+
+    /// The desktop changed size (a resolution change): icons keep their
+    /// distance from the right edge, the Trash its corner, and icons left
+    /// off screen come back into the nearest free cells.
+    fn fit_desktop(&mut self, w: i32, h: i32) {
+        let (ow, oh) = self.size;
+        let dx = w - ow;
+        let trash_corner = (ow - CELL_W - 6, oh - CELL_H - 4);
+        for (k, p) in self.pos.iter_mut() {
+            if k == "::trash" && *p == trash_corner {
+                *p = (w - CELL_W - 6, h - CELL_H - 4);
+            } else {
+                p.0 += dx;
+            }
+        }
+        self.size = (w, h);
+        let snap = snap_to_grid();
+        let off: Vec<String> = self
+            .pos
+            .iter()
+            .filter(|(k, p)| snap && k.as_str() != "::trash" || p.0 < 0 || p.1 < desk_top() || p.0 > w - CELL_W || p.1 > h - CELL_H)
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.snap(&off);
     }
 
     fn clean_up(&mut self) {
@@ -1911,8 +2131,9 @@ impl Folder {
                 f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, WHITE);
             } else if self.desktop {
                 // Labels on the desktop sit on a white strip, as on Mac OS 9.
+                let ghost = matches!(&it.target, Target::Volume(v) if !v.mounted);
                 ui.c.fill(lr, WHITE);
-                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, BLACK);
+                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, if ghost { gray(8) } else { BLACK });
             } else {
                 f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, if it.alias { gray(3) } else { BLACK });
             }
@@ -2120,6 +2341,7 @@ impl App for Seeker {
                     MenuItem::new("s.view_list", "as List").checked(is_list).enabled(is_folder),
                     MenuItem::sep(),
                     MenuItem::new("s.clean_up", "Clean Up"),
+                    MenuItem::new("s.snap", "Snap to Grid").checked(snap_to_grid()),
                     MenuItem::new("", "Arrange").sub(vec![
                         MenuItem::new("s.sort_name", "by Name").checked(sort == Sort::Name),
                         MenuItem::new("s.sort_date", "by Date Modified").checked(sort == Sort::Date),
@@ -2185,6 +2407,24 @@ impl App for Seeker {
         for f in &self.finds {
             cx.redraw(f.id);
         }
+        // Disks finished mounting.
+        let done: Vec<(String, Result<PathBuf, String>)> = {
+            let mut g = self.mounting.lock().unwrap();
+            let d = g.iter().filter_map(|(n, r)| r.clone().map(|r| (n.clone(), r))).collect();
+            g.retain(|(_, r)| r.is_none());
+            d
+        };
+        for (name, r) in done {
+            match r {
+                Ok(p) => {
+                    self.mounts_key = 0;
+                    self.check_changes(cx);
+                    self.open_loc(cx, Loc::Dir(p));
+                }
+                Err(e) => cx.alert(None, "err", "stop", &format!("The disk “{name}” could not be opened."), &e, &["OK"]),
+            }
+        }
+        let mounting = !self.mounting.lock().unwrap().is_empty();
         if self.last_scan.elapsed().as_millis() > 1400 {
             self.last_scan = Instant::now();
             self.check_changes(cx);
@@ -2194,7 +2434,7 @@ impl App for Seeker {
                 cx.redraw(f.id);
             }
         }
-        cx.set_timer(if self.jobs.is_empty() { 700 } else { 100 });
+        cx.set_timer(if !self.jobs.is_empty() || mounting { 100 } else { 700 });
     }
 
     fn alert_result(&mut self, cx: &mut Cx, tag: &str, button: usize) {
@@ -2206,6 +2446,18 @@ impl App for Seeker {
                     snd(Snd::Trash);
                 }
                 self.trash_full = false;
+                self.refresh_all();
+                cx.redraw_all();
+            }
+            (t, 0) if t.starts_with("allowrun:") => {
+                let p = PathBuf::from(&t["allowrun:".len()..]);
+                match set_executable(&p, true) {
+                    Ok(()) => {
+                        snd(Snd::Launch);
+                        xdg::open_file(&p);
+                    }
+                    Err(e) => cx.alert(None, "err", "stop", "The program could not be allowed to run.", &e.to_string(), &["OK"]),
+                }
                 self.refresh_all();
                 cx.redraw_all();
             }
@@ -2227,11 +2479,14 @@ impl App for Seeker {
             }
             Event::ConfigureNotify(e) if e.window == cx.x.root => {
                 if let Some(d) = self.folders.iter().find(|f| f.desktop) {
-                    cx.resize(d.id, e.width as i32 / cx.scale, e.height as i32 / cx.scale);
+                    let (w, h) = (e.width as i32 / cx.scale, e.height as i32 / cx.scale);
                     let id = d.id;
-                    if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
-                        // Desktop icons re-flow to the new size.
-                        f.pos.retain(|k, _| k != "::trash");
+                    if d.size != (w, h) {
+                        cx.resize(id, w, h);
+                        if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+                            f.fit_desktop(w, h);
+                        }
+                        self.save_state(cx);
                     }
                 }
                 true
@@ -2242,6 +2497,20 @@ impl App for Seeker {
 
     fn settings_changed(&mut self, cx: &mut Cx) {
         self.bg = None;
+        let old_top = desk_top();
+        if set_desk_top(&cx.settings) {
+            // The menu bar changed height: move desktop icons with it (the
+            // Trash keeps its corner).
+            let top = desk_top();
+            let dy = top - old_top;
+            for f in self.folders.iter_mut().filter(|f| f.desktop) {
+                for (k, p) in f.pos.iter_mut() {
+                    if k != "::trash" {
+                        p.1 = (p.1 + dy).max(top);
+                    }
+                }
+            }
+        }
         let hidden = cx.settings.bool_or("show-hidden", false);
         if hidden != self.show_hidden {
             self.show_hidden = hidden;
@@ -2256,7 +2525,8 @@ impl App for Seeker {
     }
 
     fn persistent(&self) -> bool {
-        true
+        // The admin Seeker quits with its last window.
+        !is_admin()
     }
 }
 
@@ -2290,7 +2560,12 @@ impl Seeker {
             }
             lines.len().clamp(1, 3) as i32 * 13 + 5
         };
-        y += row(ui, y, "Kind:", &it.kind);
+        // A program that isn't allowed to run yet still looks like a document.
+        let kind = match it.path() {
+            Some(p) if it.kind == "document" && !info.exec && neoui::xdg::is_program(p) => "program (not yet allowed to run)".to_string(),
+            _ => it.kind.clone(),
+        };
+        y += row(ui, y, "Kind:", &kind);
         let size = match *info.size.lock().unwrap() {
             Some((b, n)) => {
                 if it.is_dir {
@@ -2345,6 +2620,32 @@ impl Seeker {
                     }
                 }
             }
+        }
+        // Programs (AppImages, binaries, scripts) need permission to run.
+        let mut exec = info.exec;
+        let file = editable && !it.is_dir && !it.alias && it.path().is_some();
+        let mut exec_changed = false;
+        if file && ui.checkbox(100, ui.h - 28, "Allow running as a program", &mut exec) {
+            if let Some(p) = it.path() {
+                match set_executable(p, exec) {
+                    Ok(()) => {
+                        info.exec = exec;
+                        exec_changed = true;
+                    }
+                    Err(e) => ui.cx.alert(Some(ui.win), "err", "stop", "The permissions could not be changed.", &e.to_string(), &["OK"]),
+                }
+            }
+        }
+        if exec_changed {
+            // The kind and icon follow the permission (document <-> program).
+            let info = &mut self.infos[i];
+            if let Some(p) = info.item.path().map(|p| p.to_path_buf()) {
+                let mut fresh = item_for_path(&p, &info.item.key, &[]);
+                fresh.name = info.item.name.clone();
+                info.item = fresh;
+            }
+            self.refresh_all();
+            ui.cx.redraw_all();
         }
         if let Some((p, n)) = rename {
             let win = self.folders.iter().find(|f| f.loc.dir().as_deref() == p.parent()).map(|f| f.id).unwrap_or(ui.win);

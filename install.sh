@@ -15,10 +15,11 @@ fi
 APPS="scribe calculator notepad stickies puzzle keycaps clock launcher sysinfo"
 
 if [ "$1" = uninstall ]; then
-    $SUDO rm -f "$PREFIX/bin/neoos9"
+    $SUDO rm -f "$PREFIX/bin/neoos9" "$PREFIX/bin/neoos9-webview"
     $SUDO rm -rf "$PREFIX/share/neoos9" "$PREFIX/share/themes/NeoOS9" "$PREFIX/share/icons/NeoOS9"
     for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
     $SUDO rm -f /usr/share/xsessions/neoos9.desktop
+    $SUDO rm -f /usr/share/xdg-desktop-portal/portals/neoos9.portal
     echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
     exit 0
 fi
@@ -29,10 +30,21 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "Building NeoOS 9…"
-cargo build --release
+cargo build --release -p neoos9
+# Voyager's web view needs WebKitGTK (webkit2gtk 4.1 development files);
+# without it everything else still works.
+WEBVIEW=1
+echo "Building the web view for Voyager (WebKitGTK)…"
+if ! cargo build --release -p neoweb; then
+    WEBVIEW=0
+    echo "(Could not build the web view: install the webkit2gtk-4.1 development package to use Voyager.)"
+fi
 
 echo "Installing into $PREFIX…"
 $SUDO install -Dm755 target/release/neoos9 "$PREFIX/bin/neoos9"
+if [ "$WEBVIEW" = 1 ]; then
+    $SUDO install -Dm755 target/release/neoos9-webview "$PREFIX/bin/neoos9-webview"
+fi
 $SUDO mkdir -p "$PREFIX/share/neoos9/sounds" "$PREFIX/share/themes"
 $SUDO cp assets/sounds/*.wav "$PREFIX/share/neoos9/sounds/"
 $SUDO rm -rf "$PREFIX/share/themes/NeoOS9"
@@ -51,6 +63,16 @@ entry() { # id name comment
 }
 entry scribe "Scribe" "Edit plain text files"
 entry seeker "Seeker" "Browse files and folders"
+
+# NeoOS's file chooser for every program (xdg-desktop-portal reads its
+# backends from /usr/share only).
+printf '[portal]\nDBusName=org.freedesktop.impl.portal.desktop.neoos9\nInterfaces=org.freedesktop.impl.portal.FileChooser\nUseIn=NeoOS9\n' > /tmp/neoos9.portal.$$
+if [ "$(id -u)" = 0 ]; then
+    install -Dm644 /tmp/neoos9.portal.$$ /usr/share/xdg-desktop-portal/portals/neoos9.portal
+elif ! sudo install -Dm644 /tmp/neoos9.portal.$$ /usr/share/xdg-desktop-portal/portals/neoos9.portal; then
+    echo "(Could not register the file chooser portal; other programs will use their own Open dialogs.)"
+fi
+rm -f /tmp/neoos9.portal.$$
 
 # The login screen entry (display managers look in /usr/share/xsessions).
 sed "s|^Exec=.*|Exec=$PREFIX/bin/neoos9 session|" session/neoos9.desktop > /tmp/neoos9.desktop.$$

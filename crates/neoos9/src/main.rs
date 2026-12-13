@@ -1,5 +1,7 @@
 //! NeoOS 9: one program, many parts. `neoos9 <part> [args]`.
 
+mod admin;
+mod portal;
 mod apps;
 mod catalog;
 mod fsops;
@@ -7,13 +9,14 @@ mod menubar;
 mod panels;
 mod seeker;
 mod session;
+mod sni;
 mod strip;
 mod tray;
 mod wm;
 
 fn usage() {
     eprintln!(
-        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n\n  apps: scribe calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu>\n",
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -31,10 +34,16 @@ fn main() {
         "wm" => wm::run(),
         "menubar" => menubar::run(),
         "seeker" | "finder" => seeker::run(rest),
+        "admin" => admin::run(rest),
+        "choose" => portal::choose(rest),
+        "portal" => portal::serve(),
         "scribe" => apps::scribe::run(rest),
         "calculator" => apps::calculator::run(),
         "notepad" => apps::notepad::run(),
         "stickies" => apps::stickies::run(),
+        "terminal" => apps::terminal::run(rest),
+        "media" | "player" => apps::media::run(rest),
+        "browser" | "voyager" => apps::browser::run(rest),
         "puzzle" => apps::puzzle::run(),
         "keycaps" => apps::keycaps::run(),
         "clock" => apps::clock::run(),

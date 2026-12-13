@@ -6,17 +6,56 @@
 use crate::apps::{output, run_cmd};
 use crate::panels;
 use neoui::{Cx, MenuItem, Ui, WinId, WinKind, WindowSpec};
-use platinum::menu::{self as pmenu, BAR_H};
+use platinum::menu as pmenu;
 use platinum::{gray, icons, Image, Rect, BLACK, WHITE};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::*;
 
-pub const H: i32 = 22;
-const MW: i32 = 30;
-const TW: i32 = 22;
-const TAB: i32 = 14;
 const CAP: i32 = 2;
+
+/// The strip's measurements for its size setting (small, medium, large).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Dims {
+    pub h: i32,
+    mw: i32,
+    tw: i32,
+    tab: i32,
+    pub icon: i32,
+}
+
+pub const SIZES: &[(&str, &str)] = &[("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+
+pub fn dims(size: &str) -> Dims {
+    let icon = match size {
+        "medium" => 24,
+        "large" => 32,
+        _ => 16,
+    };
+    Dims { h: icon + 6, mw: icon + 14, tw: icon + 6, tab: 14 + (icon - 16) / 2, icon }
+}
 const ANIM_MS: f32 = 140.0;
+/// How long an auto-hiding strip stays after the pointer leaves it.
+const LINGER: Duration = Duration::from_millis(800);
+
+/// Where the strip sits among windows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+    Above,
+    Below,
+    /// In front, but slides out of the way while a window covers it; the
+    /// pointer at the screen edge brings it back.
+    AutoHide,
+}
+
+pub const LAYERS: &[(&str, &str)] = &[("above", "In Front of Windows"), ("below", "Behind Windows"), ("autohide", "Hide When a Window Covers It")];
+
+pub fn layer(s: &platinum::Settings) -> Layer {
+    match s.str_or("control-strip-layer", "above") {
+        "below" => Layer::Below,
+        "autohide" => Layer::AutoHide,
+        _ => Layer::Above,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Module {
@@ -51,8 +90,8 @@ impl Module {
             _ => true,
         }
     }
-    fn icon(self) -> Option<Image> {
-        icons::icon(
+    fn icon(self, size: i32) -> Option<Image> {
+        let img = icons::icon(
             match self {
                 Module::Sound => "ext-audio",
                 Module::Media => "audio-cd",
@@ -61,8 +100,9 @@ impl Module {
                 Module::Battery => "ext-power",
                 Module::Energy => "ext-power",
             },
-            16,
-        )
+            if size > 16 { 32 } else { 16 },
+        )?;
+        Some(if img.w == size { img } else { img.resized(size, size) })
     }
 }
 
@@ -105,8 +145,21 @@ pub struct Strip {
     menu_due: bool,
     geom: (i32, i32, i32, i32),
     icons: Vec<Option<Image>>,
+    pub d: Dims,
+    pub layer: Layer,
+    /// What the window manager was told (behind windows or not).
+    below_sent: Option<bool>,
+    /// Bottom of the menu bar, logical.
+    bar_h: i32,
+    /// Auto-hide: hidden (or going), the slide, the last time the pointer
+    /// was on the strip or at the edge.
+    hidden: bool,
+    hide_anim: Option<(f32, f32, Instant)>,
+    hide_at: f32,
+    hover_at: Option<Instant>,
 }
 
+#[allow(non_snake_case)]
 impl Strip {
     pub fn open(cx: &mut Cx) -> Strip {
         let s = &cx.settings;
@@ -114,10 +167,104 @@ impl Strip {
         let y = s.get("control-strip-y").and_then(|v| v.parse().ok());
         let collapsed = s.bool_or("control-strip-collapsed", false);
         let modules = enabled_modules(s);
-        let win = cx.open_window(WindowSpec::new("Control Strip", TAB + 2, H).kind(WinKind::Panel).at(0, 0).min(1, 1).fixed());
-        let icons = modules.iter().map(|m| m.icon()).collect();
+        let d = dims(s.str_or("control-strip-size", "small"));
+        let (lay, bar_h) = (layer(s), pmenu::bar_dims_for(s).h);
+        let win = cx.open_window(WindowSpec::new("Control Strip", d.tab + 2, d.h).kind(WinKind::Panel).at(0, 0).min(1, 1).fixed());
+        let icons = modules.iter().map(|m| m.icon(d.icon)).collect();
         refresh_volume();
-        Strip { win, right, y, collapsed, modules, anim: None, drag: None, pressed: None, menu_due: false, geom: (0, 0, 0, 0), icons }
+        let mut st = Strip {
+            win,
+            right,
+            y,
+            collapsed,
+            modules,
+            anim: None,
+            drag: None,
+            pressed: None,
+            menu_due: false,
+            geom: (0, 0, 0, 0),
+            icons,
+            d,
+            layer: lay,
+            below_sent: None,
+            bar_h,
+            hidden: false,
+            hide_anim: None,
+            hide_at: 0.0,
+            hover_at: None,
+        };
+        st.send_layer(cx);
+        st
+    }
+
+    /// Tell the window manager whether the strip sits behind windows.
+    fn send_layer(&mut self, cx: &Cx) {
+        let below = self.layer == Layer::Below;
+        if self.below_sent == Some(below) {
+            return;
+        }
+        self.below_sent = Some(below);
+        let a = cx.x.atoms;
+        cx.x.wm_request(self.win, a._NET_WM_STATE, [below as u32, a._NET_WM_STATE_BELOW, 0, 1, 0]);
+    }
+
+    /// Along the bottom of the screen (rather than moved up a side).
+    fn at_bottom(&self, sh: i32) -> bool {
+        self.top(sh) >= sh - self.d.h
+    }
+
+    /// How far hidden now (0 shown, 1 hidden), partway through the slide.
+    fn hide_now(&mut self) -> (f32, bool) {
+        if let Some((from, to, t0)) = self.hide_anim {
+            let t = t0.elapsed().as_millis() as f32 / (ANIM_MS * 1.5);
+            if t >= 1.0 {
+                self.hide_anim = None;
+                self.hide_at = to;
+            } else {
+                let e = 1.0 - (1.0 - t) * (1.0 - t);
+                self.hide_at = from + (to - from) * e;
+                return (self.hide_at, true);
+            }
+        }
+        (self.hide_at, false)
+    }
+
+    /// Auto-hide: slide away while a window covers the strip, come back
+    /// when the pointer touches the screen edge beside it.
+    pub fn autohide_tick(&mut self, cx: &mut Cx, tray: usize) {
+        let s = cx.scale;
+        let (sw, sh) = cx.x.screen_size();
+        let w = self.target_width(tray);
+        let top = self.top(sh / s);
+        let x = if self.right { sw / s - w } else { 0 };
+        let shown = Rect::new(x * s, top * s, w * s, self.d.h * s);
+        let Some(p) = cx.x.conn.query_pointer(cx.x.root).ok().and_then(|c| c.reply().ok()) else { return };
+        let (px, py) = (p.root_x as i32, p.root_y as i32);
+        let edge = 2 * s;
+        let at_edge = if self.at_bottom(sh / s) {
+            py >= sh - edge && px >= shown.x - 40 * s && px < shown.right() + 40 * s
+        } else if self.right {
+            px >= sw - edge && py >= shown.y && py < shown.bottom()
+        } else {
+            px < edge && py >= shown.y && py < shown.bottom()
+        };
+        let on_strip = !self.hidden && shown.contains(px, py);
+        if at_edge || on_strip || self.drag.is_some() || self.menu_due {
+            self.hover_at = Some(Instant::now());
+        }
+        let lingering = self.hover_at.map(|t| t.elapsed() < LINGER).unwrap_or(false);
+        let hide = !lingering && covered(cx, shown, self.win);
+        self.slide(cx, hide);
+    }
+
+    fn slide(&mut self, cx: &mut Cx, hide: bool) {
+        if hide == self.hidden {
+            return;
+        }
+        self.hidden = hide;
+        let (now, _) = self.hide_now();
+        self.hide_anim = Some((now, if hide { 1.0 } else { 0.0 }, Instant::now()));
+        cx.redraw(self.win);
     }
 
     /// Pick up changed settings (not while the user is dragging).
@@ -131,20 +278,31 @@ impl Strip {
         if c != self.collapsed && self.anim.is_none() {
             self.collapsed = c;
         }
+        self.bar_h = pmenu::bar_dims_for(s).h;
+        self.layer = layer(s);
+        if self.layer != Layer::AutoHide {
+            self.hidden = false;
+            self.hide_anim = None;
+            self.hide_at = 0.0;
+        }
+        self.geom = (0, 0, 0, 0);
         let m = enabled_modules(s);
-        if m != self.modules {
-            self.icons = m.iter().map(|m| m.icon()).collect();
+        let d = dims(s.str_or("control-strip-size", "small"));
+        if m != self.modules || d != self.d {
+            self.icons = m.iter().map(|m| m.icon(d.icon)).collect();
             self.modules = m;
+            self.d = d;
         }
     }
 
     fn full_width(&self, tray: usize) -> i32 {
+        let Dims { mw: MW, tw: TW, tab: TAB, .. } = self.d;
         CAP + self.modules.len() as i32 * MW + tray as i32 * TW + if tray > 0 { 4 } else { 0 } + TAB
     }
 
     fn target_width(&self, tray: usize) -> i32 {
         if self.collapsed {
-            TAB + 1
+            self.d.tab + 1
         } else {
             self.full_width(tray)
         }
@@ -166,21 +324,38 @@ impl Strip {
     }
 
     fn top(&self, sh: i32) -> i32 {
-        let bottom = sh - H;
-        self.y.unwrap_or(bottom).clamp(BAR_H, bottom.max(BAR_H))
+        let bottom = sh - self.d.h;
+        self.y.unwrap_or(bottom).clamp(self.bar_h, bottom.max(self.bar_h))
     }
 
     /// Move the window to its place for width `w` (logical).
     fn place(&mut self, cx: &Cx, w: i32) {
+        self.send_layer(cx);
         let s = cx.scale;
         let (sw, sh) = cx.x.screen_size();
         let (sw, sh) = (sw / s, sh / s);
-        let x = if self.right { sw - w } else { 0 };
-        let y = self.top(sh);
+        let mut x = if self.right { sw - w } else { 0 };
+        let mut y = self.top(sh);
+        let H = self.d.h;
+        // Auto-hidden: slid off the screen but for a sliver.
+        let (f, _) = self.hide_now();
+        if f > 0.0 {
+            if self.at_bottom(sh) {
+                y += ((H - 2) as f32 * f) as i32;
+            } else if self.right {
+                x += ((w - 2) as f32 * f) as i32;
+            } else {
+                x -= ((w - 2) as f32 * f) as i32;
+            }
+        }
         let g = (x, y, w, H);
         if g != self.geom {
             self.geom = g;
-            let _ = cx.x.conn.configure_window(self.win, &ConfigureWindowAux::new().x(x * s).y(y * s).width((w * s) as u32).height((H * s) as u32).stack_mode(StackMode::ABOVE));
+            let mut aux = ConfigureWindowAux::new().x(x * s).y(y * s).width((w * s) as u32).height((H * s) as u32);
+            if self.layer != Layer::Below {
+                aux = aux.stack_mode(StackMode::ABOVE);
+            }
+            let _ = cx.x.conn.configure_window(self.win, &aux);
             cx.x.flush();
         }
     }
@@ -193,6 +368,7 @@ impl Strip {
     /// width): modules, tray icons and the tab.
     fn slots(&self, tray: usize) -> (Vec<Rect>, Vec<Rect>, Rect) {
         let full = self.full_width(tray);
+        let Dims { h: H, mw: MW, tw: TW, tab: TAB, .. } = self.d;
         let mut x = if self.right { TAB } else { CAP };
         let mut m = vec![];
         for _ in &self.modules {
@@ -223,9 +399,11 @@ impl Strip {
             }
             self.pressed = None;
         }
+        let Dims { h: H, tw: TW, tab: TAB, icon: IC, .. } = self.d;
         let (w, animating) = self.width_now(tray);
         self.place(ui.cx, w);
-        if animating {
+        let (_, sliding) = self.hide_now();
+        if animating || sliding {
             ui.frame_in(16);
         }
         let full = self.full_width(tray);
@@ -248,8 +426,18 @@ impl Strip {
             }
             let m = self.modules[k];
             match m {
-                Module::Battery => draw_battery(c, r.x + 3, 6),
-                Module::Sound => draw_speaker(c, r.x + 3, 3),
+                Module::Battery | Module::Sound => {
+                    // Drawn at 16 pixels, then scaled to the strip's size.
+                    let mut small = platinum::Canvas::new(16, 16);
+                    if m == Module::Sound {
+                        draw_speaker(&mut small, 0, 0);
+                    } else {
+                        draw_battery(&mut small, 0, 3);
+                    }
+                    let img = small.snapshot(Rect::new(0, 0, 16, 16));
+                    let img = if IC == 16 { img } else { img.resized(IC, IC) };
+                    c.image(&img, r.x + 3, 3);
+                }
                 _ => {
                     if let Some(i) = &self.icons[k] {
                         c.image(i, r.x + 3, 3);
@@ -257,7 +445,7 @@ impl Strip {
                 }
             }
             // The pop-up arrow.
-            let (ax, ay) = (r.x + 22, 8);
+            let (ax, ay) = (r.x + IC + 6, H / 2 - 3);
             for i in 0..3 {
                 c.vline(ax + i, ay + i, ay + 6 - i, BLACK);
             }
@@ -307,6 +495,8 @@ impl Strip {
             let items = vec![
                 MenuItem::new("cs.collapse", if self.collapsed { "Show Control Strip" } else { "Tuck Away Control Strip" }),
                 MenuItem::new("cs.side", if self.right { "Move to Left Side" } else { "Move to Right Side" }),
+                MenuItem::new("", "Size").sub(SIZES.iter().map(|(id, label)| MenuItem::new(&format!("cs.size:{id}"), label).checked(dims(id) == self.d)).collect()),
+                MenuItem::new("", "Position").sub(LAYERS.iter().map(|(id, label)| MenuItem::new(&format!("cs.layer:{id}"), label).checked(layer_id(self.layer) == *id)).collect()),
                 MenuItem::sep(),
                 MenuItem::new("cs.hide", "Hide Control Strip"),
                 MenuItem::new("mb.builtin:panel:controlstrip", "Control Strip Settings…"),
@@ -347,13 +537,13 @@ impl Strip {
                 }
             }
         }
-        let pos = trays.iter().map(|r| ((r.x + ox + (TW - 16) / 2) * s, 3 * s)).collect();
+        let pos = trays.iter().map(|r| ((r.x + ox + (TW - IC) / 2) * s, 3 * s)).collect();
         (pos, chosen)
     }
 
     /// Toggle tucked away, with the slide.
     pub fn toggle(&mut self, cx: &mut Cx, tray: usize) {
-        let from = self.geom.2.max(TAB + 1);
+        let from = self.geom.2.max(self.d.tab + 1);
         self.collapsed = !self.collapsed;
         self.anim = Some((from, self.target_width(tray), Instant::now()));
         platinum::sound::ui(if self.collapsed { platinum::sound::Ui::WindowCollapse } else { platinum::sound::Ui::WindowExpand });
@@ -372,7 +562,7 @@ impl Strip {
         let s = ui.cx.scale;
         let (_, mh) = pmenu::menu_size(&items);
         let (rx, top) = ui.to_root(r.x, 0);
-        let ry = if top - mh * s >= BAR_H * s { top - mh * s + s } else { top + H * s - s };
+        let ry = if top - mh * s >= self.bar_h * s { top - mh * s + s } else { top + self.d.h * s - s };
         ui.popup_menu_at(&items, rx, ry)
     }
 }
@@ -554,6 +744,12 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
         }
     } else if let Some(a) = id.strip_prefix("cs.wifi:") {
         let _ = run_cmd("nmcli", &["radio", "wifi", a]);
+    } else if let Some(size) = id.strip_prefix("cs.size:") {
+        let size = size.to_string();
+        crate::apps::change_settings(cx, |s| s.set("control-strip-size", &size));
+    } else if let Some(l) = id.strip_prefix("cs.layer:") {
+        let l = l.to_string();
+        crate::apps::change_settings(cx, |s| s.set("control-strip-layer", &l));
     } else if id == "cs.hide" {
         crate::apps::change_settings(cx, |s| s.set_bool("control-strip", false));
     } else {
@@ -561,4 +757,43 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
     }
     let _ = Module::Sound.id();
     true
+}
+
+fn layer_id(l: Layer) -> &'static str {
+    match l {
+        Layer::Above => "above",
+        Layer::Below => "below",
+        Layer::AutoHide => "autohide",
+    }
+}
+
+/// Whether a visible window (frame included) overlaps `r` (physical, root).
+fn covered(cx: &Cx, r: Rect, own: u32) -> bool {
+    let x = &cx.x;
+    let a = x.atoms;
+    for w in x.get_prop_u32s(x.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW) {
+        if w == own {
+            continue;
+        }
+        let ty = x.get_prop_u32s(w, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
+        if ty.contains(&a._NET_WM_WINDOW_TYPE_DOCK) || ty.contains(&a._NET_WM_WINDOW_TYPE_DESKTOP) {
+            continue;
+        }
+        if x.get_prop_u32s(w, a._NET_WM_STATE, AtomEnum::ATOM).contains(&a._NET_WM_STATE_HIDDEN) {
+            continue;
+        }
+        let viewable = x.conn.get_window_attributes(w).ok().and_then(|c| c.reply().ok()).map(|at| at.map_state == MapState::VIEWABLE).unwrap_or(false);
+        if !viewable {
+            continue;
+        }
+        let Some(g) = x.conn.get_geometry(w).ok().and_then(|c| c.reply().ok()) else { continue };
+        let Some(t) = x.conn.translate_coordinates(w, x.root, 0, 0).ok().and_then(|c| c.reply().ok()) else { continue };
+        let e = x.get_prop_u32s(w, a._NET_FRAME_EXTENTS, AtomEnum::CARDINAL);
+        let (l, rt, tp, b) = if e.len() >= 4 { (e[0] as i32, e[1] as i32, e[2] as i32, e[3] as i32) } else { (0, 0, 0, 0) };
+        let wr = Rect::new(t.dst_x as i32 - l, t.dst_y as i32 - tp, g.width as i32 + l + rt, g.height as i32 + tp + b);
+        if wr.intersects(&r) {
+            return true;
+        }
+    }
+    false
 }

@@ -1,0 +1,17 @@
+[package]
+name = "neoweb"
+description = "The web view behind NeoOS 9's browser: WebKitGTK in an XEmbed plug, driven over stdin/stdout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neoos9-webview"
+path = "src/main.rs"
+
+[dependencies]
+gtk = "0.18"
+glib = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
+serde_json = "1"
+javascriptcore-rs = "=1.1"

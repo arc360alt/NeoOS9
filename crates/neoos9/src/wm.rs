@@ -52,6 +52,8 @@ struct Client {
     fullscreen: bool,
     hidden: bool,
     above: bool,
+    /// _NET_WM_STATE_BELOW: just above the desktop, under other windows.
+    below: bool,
     transient_for: Option<Window>,
     modal: bool,
     delete_proto: bool,
@@ -178,7 +180,7 @@ impl Wm {
             a._NET_CLOSE_WINDOW, a._NET_WM_NAME, a._NET_WM_WINDOW_TYPE, a._NET_WM_WINDOW_TYPE_NORMAL, a._NET_WM_WINDOW_TYPE_DIALOG,
             a._NET_WM_WINDOW_TYPE_UTILITY, a._NET_WM_WINDOW_TYPE_DOCK, a._NET_WM_WINDOW_TYPE_DESKTOP, a._NET_WM_WINDOW_TYPE_SPLASH,
             a._NET_WM_WINDOW_TYPE_NOTIFICATION, a._NET_WM_STATE, a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_MAXIMIZED_VERT,
-            a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_HIDDEN, a._NET_WM_STATE_SHADED, a._NET_WM_STATE_MODAL, a._NET_WM_STATE_ABOVE,
+            a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_HIDDEN, a._NET_WM_STATE_SHADED, a._NET_WM_STATE_MODAL, a._NET_WM_STATE_ABOVE, a._NET_WM_STATE_BELOW,
             a._NET_WM_STATE_FOCUSED, a._NET_WM_STRUT, a._NET_WM_STRUT_PARTIAL, a._NET_WORKAREA, a._NET_FRAME_EXTENTS, a._NET_WM_MOVERESIZE,
             a._NET_NUMBER_OF_DESKTOPS, a._NET_CURRENT_DESKTOP, a._NET_DESKTOP_NAMES, a._NET_WM_DESKTOP, a._NET_DESKTOP_GEOMETRY,
             a._NET_DESKTOP_VIEWPORT, a._NET_REQUEST_FRAME_EXTENTS, a._NET_WM_ALLOWED_ACTIONS,
@@ -356,6 +358,7 @@ impl Wm {
         let states = self.x.get_prop_u32s(w, a._NET_WM_STATE, AtomEnum::ATOM);
         c.modal = states.contains(&a._NET_WM_STATE_MODAL);
         c.above = states.contains(&a._NET_WM_STATE_ABOVE);
+        c.below = states.contains(&a._NET_WM_STATE_BELOW);
         let st = self.x.get_prop_u32s(w, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL);
         let st = if st.len() >= 4 { st } else { self.x.get_prop_u32s(w, a._NET_WM_STRUT, AtomEnum::CARDINAL) };
         c.strut = if st.len() >= 4 { [st[0], st[1], st[2], st[3]] } else { [0; 4] };
@@ -421,6 +424,7 @@ impl Wm {
             fullscreen: false,
             hidden: false,
             above: false,
+            below: false,
             transient_for: None,
             modal: false,
             delete_proto: false,
@@ -742,8 +746,34 @@ impl Wm {
     // ---- stacking and focus ------------------------------------------------------
 
     fn layer(&self, c: &Client) -> i32 {
+        // Dialogs and alerts never sit below the window they belong to
+        // (an alert from a floating sticky note floats too).
+        let own = self.own_layer(c);
+        let mut parent = c.transient_for;
+        let mut depth = 0;
+        let mut l = own;
+        while let Some(p) = parent.and_then(|p| self.clients.get(&p)) {
+            l = l.max(self.own_layer(p));
+            parent = p.transient_for;
+            depth += 1;
+            if depth > 8 {
+                break;
+            }
+        }
+        // A dialog of the frontmost application stays above its floating windows.
+        if c.ty == Ty::Dialog && l < 3 {
+            let front = self.focused.and_then(|f| self.clients.get(&f)).map(|f| f.class.as_str());
+            if front == Some(c.class.as_str()) && self.clients.values().any(|o| o.ty == Ty::Utility && o.class == c.class) {
+                l = 3;
+            }
+        }
+        l
+    }
+
+    fn own_layer(&self, c: &Client) -> i32 {
         match c.ty {
             Ty::Desktop => 0,
+            _ if c.below && !(c.fullscreen && self.focused == Some(c.win)) => 1,
             Ty::Dock => 4,
             Ty::Notification | Ty::Splash => 6,
             _ => {
@@ -939,6 +969,9 @@ impl Wm {
         if c.above {
             v.push(a._NET_WM_STATE_ABOVE);
         }
+        if c.below {
+            v.push(a._NET_WM_STATE_BELOW);
+        }
         if self.focused == Some(w) {
             v.push(a._NET_WM_STATE_FOCUSED);
         }
@@ -973,7 +1006,10 @@ impl Wm {
 
     fn toggle_zoom(&mut self, w: Window) {
         let wa = self.workarea();
-        let s = self.s;
+        let mon = match self.clients.get(&w) {
+            Some(c) => self.monitor_at(c.x + c.w / 2, c.y + c.h / 2),
+            None => return,
+        };
         let margins = self.clients.get(&w).map(|c| self.margins(c));
         let Some(c) = self.clients.get_mut(&w) else { return };
         let (l, r, t, b) = margins.unwrap();
@@ -989,12 +1025,13 @@ impl Wm {
             c.h = ch;
         } else {
             c.zoom_restore = Some((c.x, c.y, c.w, c.h));
-            // Leave the desktop's disk column visible, as Mac zoom did.
-            let left = wa.x + 3 * s;
-            c.x = left;
-            c.y = wa.y + 2 * s;
-            c.w = (wa.right() - left - 64 * s - l - r).min(c.max.0).max(c.min.0);
-            c.h = (wa.bottom() - c.y - t - b - 3 * s).min(c.max.1).max(c.min.1);
+            // Fill the work area of the window's monitor.
+            let area = mon.intersect(&wa);
+            let area = if area.is_empty() { wa } else { area };
+            c.x = area.x;
+            c.y = area.y;
+            c.w = (area.w - l - r).min(c.max.0).max(c.min.0);
+            c.h = (area.h - t - b).min(c.max.1).max(c.min.1);
         }
         c.collapsed = false;
         self.apply_geometry(w);
@@ -1462,6 +1499,8 @@ impl Wm {
                     c.collapsed
                 } else if prop == a._NET_WM_STATE_ABOVE {
                     c.above
+                } else if prop == a._NET_WM_STATE_BELOW {
+                    c.below
                 } else if prop == a._NET_WM_STATE_HIDDEN {
                     c.hidden
                 } else {
@@ -1483,7 +1522,14 @@ impl Wm {
                 } else if prop == a._NET_WM_STATE_SHADED {
                     self.toggle_collapse(w);
                 } else if prop == a._NET_WM_STATE_ABOVE {
-                    self.clients.get_mut(&w).unwrap().above = want;
+                    let c = self.clients.get_mut(&w).unwrap();
+                    c.above = want;
+                    c.below &= !want;
+                    self.restack();
+                } else if prop == a._NET_WM_STATE_BELOW {
+                    let c = self.clients.get_mut(&w).unwrap();
+                    c.below = want;
+                    c.above &= !want;
                     self.restack();
                 } else if prop == a._NET_WM_STATE_HIDDEN {
                     let class = self.clients[&w].class.clone();

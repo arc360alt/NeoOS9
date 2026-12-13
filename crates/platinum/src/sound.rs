@@ -23,6 +23,8 @@ pub const CONTROLS: u8 = 4;
 pub const FINDER: u8 = 8;
 
 static ENABLED: AtomicU8 = AtomicU8::new(MENUS | WINDOWS | CONTROLS | FINDER);
+/// How loud NeoOS's own sounds play, 0-100 (apart from the system volume).
+static LEVEL: AtomicU8 = AtomicU8::new(100);
 
 /// What the theme sounds are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +143,7 @@ pub fn configure(s: &crate::Settings) {
         }
     }
     ENABLED.store(m, Ordering::Relaxed);
+    LEVEL.store(s.int_or("sound-effects-volume", 100).clamp(0, 100) as u8, Ordering::Relaxed);
 }
 
 /// Where the theme sounds live, if installed.
@@ -154,17 +157,60 @@ pub fn ui(ev: Ui) {
     if ENABLED.load(Ordering::Relaxed) & cat == 0 {
         return;
     }
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(track_dir) else { return };
+    let Some(dir) = dir() else { return };
     play_file(&dir.join(format!("{code}.wav")));
+}
+
+fn dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(track_dir).as_ref()
 }
 
 /// Play a WAV file through the mixer.
 pub fn play_file(p: &Path) {
-    let Some(samples) = load(p) else { return };
-    if let Ok(tx) = player().lock() {
-        let _ = tx.send(samples);
+    if LEVEL.load(Ordering::Relaxed) == 0 {
+        return;
     }
+    let Some(samples) = load(p) else { return };
+    send(Msg::Play(samples));
+}
+
+/// Keep a theme sound playing over and over while `on` (a scroll bar held
+/// or dragged), and cut it short as soon as it goes off.
+pub fn ui_loop(ev: Ui, on: bool) {
+    let (code, cat) = ev.code();
+    let key = ev as u32;
+    if !on {
+        send(Msg::Stop(key));
+        return;
+    }
+    if ENABLED.load(Ordering::Relaxed) & cat == 0 || LEVEL.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(dir) = dir() else { return };
+    let Some(samples) = load(&dir.join(format!("{code}.wav"))) else { return };
+    send(Msg::Loop(key, samples));
+}
+
+fn send(m: Msg) {
+    if let Ok(tx) = player().lock() {
+        let _ = tx.send(m);
+    }
+}
+
+enum Msg {
+    Play(Pcm),
+    /// Repeat until stopped; a loop already playing under this key goes on.
+    Loop(u32, Pcm),
+    Stop(u32),
+}
+
+struct Voice {
+    pcm: Pcm,
+    pos: usize,
+    looping: Option<u32>,
+    /// Fading out over the next chunk, then gone.
+    fading: bool,
 }
 
 // ---- decoding ---------------------------------------------------------------------
@@ -245,8 +291,8 @@ pub fn decode_wav(b: &[u8]) -> Option<Vec<i16>> {
 
 // ---- the mixer ---------------------------------------------------------------------
 
-fn player() -> &'static Mutex<Sender<Pcm>> {
-    static P: OnceLock<Mutex<Sender<Pcm>>> = OnceLock::new();
+fn player() -> &'static Mutex<Sender<Msg>> {
+    static P: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
     P.get_or_init(|| {
         let (tx, rx) = channel();
         std::thread::Builder::new().name("neoos9-sound".into()).spawn(move || mixer(rx)).ok();
@@ -284,13 +330,38 @@ unsafe fn libc_fcntl_pipe_size(fd: i32, size: i32) {
     fcntl(fd, F_SETPIPE_SZ, size);
 }
 
-fn mixer(rx: Receiver<Pcm>) {
+fn mixer(rx: Receiver<Msg>) {
     let chunk = (RATE / 100) as usize * 2; // 10 ms, stereo
+    fn take(voices: &mut Vec<Voice>, m: Msg) {
+        match m {
+            Msg::Play(p) => {
+                // The same sound restarting replaces itself (menus).
+                voices.retain(|v| !(Arc::ptr_eq(&v.pcm, &p) && v.looping.is_none()));
+                voices.push(Voice { pcm: p, pos: 0, looping: None, fading: false });
+            }
+            Msg::Loop(k, p) => {
+                if let Some(v) = voices.iter_mut().find(|v| v.looping == Some(k)) {
+                    v.fading = false;
+                } else {
+                    voices.push(Voice { pcm: p, pos: 0, looping: Some(k), fading: false });
+                }
+            }
+            Msg::Stop(k) => {
+                for v in voices.iter_mut().filter(|v| v.looping == Some(k)) {
+                    v.fading = true;
+                }
+            }
+        }
+    }
     loop {
         // Idle: wait for a sound, then start the output.
         let Ok(first) = rx.recv() else { return };
+        let mut voices: Vec<Voice> = vec![];
+        take(&mut voices, first);
+        if voices.is_empty() {
+            continue;
+        }
         let Some(mut child) = open_output() else { continue };
-        let mut voices: Vec<(Pcm, usize)> = vec![(first, 0)];
         let mut idle = 0;
         let mut buf = vec![0i16; chunk];
         let mut bytes = vec![0u8; chunk * 2];
@@ -298,11 +369,7 @@ fn mixer(rx: Receiver<Pcm>) {
         while idle < 150 {
             loop {
                 match if voices.is_empty() { rx.recv_timeout(Duration::from_millis(10)) } else { rx.try_recv().map_err(|_| RecvTimeoutError::Timeout) } {
-                    Ok(p) => {
-                        // The same sound restarting replaces itself (menus).
-                        voices.retain(|(v, _)| !Arc::ptr_eq(v, &p));
-                        voices.push((p, 0));
-                    }
+                    Ok(m) => take(&mut voices, m),
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(_) => break,
                 }
@@ -310,17 +377,37 @@ fn mixer(rx: Receiver<Pcm>) {
             for s in buf.iter_mut() {
                 *s = 0;
             }
-            for (v, pos) in voices.iter_mut() {
-                let end = (*pos + chunk).min(v.len());
-                for (i, s) in v[*pos..end].iter().enumerate() {
-                    buf[i] = buf[i].saturating_add(*s);
+            for v in voices.iter_mut() {
+                let n = v.pcm.len();
+                if n == 0 {
+                    v.pos = 0;
+                    v.looping = None;
+                    continue;
                 }
-                *pos = end;
+                for (i, out) in buf.iter_mut().enumerate() {
+                    if v.pos >= n {
+                        if v.looping.is_some() {
+                            v.pos = 0;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut s = v.pcm[v.pos] as i32;
+                    if v.fading {
+                        s = s * (chunk - i) as i32 / chunk as i32;
+                    }
+                    *out = out.saturating_add(s as i16);
+                    v.pos += 1;
+                }
             }
-            voices.retain(|(v, pos)| *pos < v.len());
+            voices.retain(|v| !v.fading && (v.looping.is_some() || v.pos < v.pcm.len()));
             idle = if voices.is_empty() { idle + 1 } else { 0 };
+            // Effects volume, on a curve so the slider feels even.
+            let lv = LEVEL.load(Ordering::Relaxed) as i32;
+            let gain = lv * lv; // out of 10000
             for (i, s) in buf.iter().enumerate() {
-                bytes[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+                let v = if gain >= 10000 { *s } else { ((*s as i32 * gain) / 10000) as i16 };
+                bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
             }
             match stdin.as_mut() {
                 Some(w) => {

@@ -317,6 +317,8 @@ pub struct Volume {
     pub device: String,
     pub removable: bool,
     pub optical: bool,
+    /// False: a plugged-in disk not mounted yet (`mount` is empty).
+    pub mounted: bool,
 }
 
 fn unescape_mount(s: &str) -> String {
@@ -325,7 +327,7 @@ fn unescape_mount(s: &str) -> String {
 
 pub fn volumes() -> Vec<Volume> {
     let s = platinum::Settings::load();
-    let mut v = vec![Volume { name: s.str_or("disk-name", "NeoOS HD").to_string(), mount: PathBuf::from("/"), device: String::new(), removable: false, optical: false }];
+    let mut v = vec![Volume { name: s.str_or("disk-name", "NeoOS HD").to_string(), mount: PathBuf::from("/"), device: String::new(), removable: false, optical: false, mounted: true }];
     let user = std::env::var("USER").unwrap_or_default();
     let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     for line in text.lines() {
@@ -343,9 +345,96 @@ pub fn volumes() -> Vec<Volume> {
             continue;
         }
         let name = Path::new(&mp).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(mp.clone());
-        v.push(Volume { name, mount: PathBuf::from(&mp), device: dev.to_string(), removable: true, optical: dev.contains("/sr") || f[2] == "iso9660" || f[2] == "udf" });
+        v.push(Volume { name, mount: PathBuf::from(&mp), device: dev.to_string(), removable: true, optical: dev.contains("/sr") || f[2] == "iso9660" || f[2] == "udf", mounted: true });
+    }
+    // Plugged-in disks that aren't mounted: shown greyed until opened.
+    for d in unmounted_disks() {
+        if !v.iter().any(|x| x.device == d.device) {
+            v.push(d);
+        }
     }
     v
+}
+
+/// Removable and hot-plugged partitions with a filesystem but no mount point.
+fn unmounted_disks() -> Vec<Volume> {
+    let Ok(o) = std::process::Command::new("lsblk").args(["-P", "-b", "-o", "PATH,LABEL,MOUNTPOINT,RM,HOTPLUG,TYPE,FSTYPE,SIZE"]).output() else { return vec![] };
+    let mut out = vec![];
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let f = parse_pairs(line);
+        let get = |k: &str| f.iter().find(|(a, _)| a == k).map(|(_, b)| b.as_str()).unwrap_or("");
+        let fs = get("FSTYPE");
+        let external = get("RM") == "1" || get("HOTPLUG") == "1";
+        let skip_fs = fs.is_empty() || fs == "swap" || fs == "crypto_LUKS" || fs.ends_with("_member");
+        if !external || skip_fs || !get("MOUNTPOINT").is_empty() || !matches!(get("TYPE"), "part" | "disk" | "rom") {
+            continue;
+        }
+        let size: u64 = get("SIZE").parse().unwrap_or(0);
+        let name = if get("LABEL").is_empty() { format!("{} Volume", neoui::xdg::format_size(size)) } else { get("LABEL").to_string() };
+        let dev = get("PATH").to_string();
+        out.push(Volume { name, mount: PathBuf::new(), optical: get("TYPE") == "rom" || dev.contains("/sr"), device: dev, removable: true, mounted: false });
+    }
+    out
+}
+
+/// `KEY="value" KEY="value"` (lsblk -P), with \xNN escapes.
+fn parse_pairs(line: &str) -> Vec<(String, String)> {
+    let mut v = vec![];
+    let mut rest = line.trim();
+    while let Some(eq) = rest.find("=\"") {
+        let key = rest[..eq].trim().to_string();
+        let after = &rest[eq + 2..];
+        let Some(end) = after.find('"') else { break };
+        let raw = &after[..end];
+        let mut val = String::new();
+        let b = raw.as_bytes();
+        let mut bytes = vec![];
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+                if let Ok(n) = u8::from_str_radix(&raw[i + 2..i + 4], 16) {
+                    bytes.push(n);
+                    i += 4;
+                    continue;
+                }
+            }
+            bytes.push(b[i]);
+            i += 1;
+        }
+        val.push_str(&String::from_utf8_lossy(&bytes));
+        v.push((key, val));
+        rest = &after[end + 1..];
+    }
+    v
+}
+
+/// Mount a plugged-in disk (no password for removable disks with udisks).
+/// Returns where it was mounted.
+pub fn mount(v: &Volume) -> Result<PathBuf, String> {
+    if neoui::xdg::which("udisksctl").is_some() {
+        let o = std::process::Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", &v.device]).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        if o.status.success() {
+            // "Mounted /dev/sdb1 at /run/media/me/LABEL"
+            if let Some(i) = text.find(" at ") {
+                return Ok(PathBuf::from(text[i + 4..].trim().trim_end_matches('.')));
+            }
+        } else {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if !err.contains("AlreadyMounted") {
+                return Err(err);
+            }
+        }
+    } else if neoui::xdg::which("gio").is_some() {
+        let o = std::process::Command::new("gio").args(["mount", "-d", &v.device]).output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+    } else {
+        return Err("Neither udisksctl (udisks2) nor gio is installed, so disks can't be mounted without the terminal.".into());
+    }
+    // Find where it went.
+    volumes().into_iter().find(|x| x.device == v.device && x.mounted).map(|x| x.mount).ok_or_else(|| "The disk was mounted, but NeoOS couldn't find where.".into())
 }
 
 /// (free, total) bytes on the filesystem holding `p`.
@@ -369,13 +458,21 @@ pub fn eject(v: &Volume) -> Result<(), String> {
         }
     };
     let mp = v.mount.to_string_lossy().to_string();
+    if !v.mounted {
+        // Not mounted: just power it off so it can be unplugged.
+        return run(&["udisksctl", "power-off", "--no-user-interaction", "-b", &v.device]);
+    }
     if neoui::xdg::which("udisksctl").is_some() && v.device.starts_with("/dev/") {
+        // Unmount only: the disk stays on the desktop, greyed, until it's
+        // unplugged (Eject it again then to power it off).
         run(&["udisksctl", "unmount", "-b", &v.device])?;
-        let _ = run(&["udisksctl", "power-off", "-b", &v.device]);
+        if v.optical {
+            let _ = run(&["eject", &v.device]);
+        }
         return Ok(());
     }
     if neoui::xdg::which("gio").is_some() {
-        if run(&["gio", "mount", "-e", &mp]).is_ok() {
+        if run(&["gio", "mount", "-u", &mp]).is_ok() {
             return Ok(());
         }
     }

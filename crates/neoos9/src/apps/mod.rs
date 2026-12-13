@@ -6,10 +6,13 @@ pub mod clock;
 pub mod keycaps;
 pub mod launcher;
 pub mod markdown;
+pub mod browser;
+pub mod media;
 pub mod notepad;
 pub mod puzzle;
 pub mod scribe;
 pub mod stickies;
+pub mod terminal;
 
 use neoui::{Cx, Menu, MenuItem, WinId};
 use platinum::Settings;

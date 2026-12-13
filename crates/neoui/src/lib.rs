@@ -16,6 +16,7 @@ pub mod xdg;
 pub use app::{run, std_menus, App, Cx, DragResult, WinId, WinKind, WindowSpec};
 pub use platinum;
 pub use platinum::menu::{Menu, MenuItem};
+pub use dialogs::FileOpts;
 pub use text::TextBuf;
 pub use ui::{FieldResp, ListResp, ListRow, ListState, Ui};
-pub use x::{Key, KeyEvent, Mods, X};
+pub use x::{Key, KeyEvent, Mods, Waker, X};

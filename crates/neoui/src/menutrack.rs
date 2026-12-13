@@ -57,7 +57,14 @@ struct Level {
     canvas: Canvas,
     /// Item whose submenu is open at the next level.
     open_sub: Option<usize>,
+    /// Menus taller than the screen scroll: the full height, and how far
+    /// down the visible part starts (logical pixels).
+    content_h: i32,
+    scroll: i32,
 }
+
+/// Height of the scroll-arrow bands of a long menu.
+const ARROW: i32 = 16;
 
 impl Level {
     fn contains(&self, rx: i32, ry: i32, s: i32) -> Option<(i32, i32)> {
@@ -68,12 +75,59 @@ impl Level {
             None
         }
     }
+    fn can_up(&self) -> bool {
+        self.scroll > 0
+    }
+    fn can_down(&self) -> bool {
+        self.scroll + self.h < self.content_h
+    }
+    /// The item at a menu-local point (none over a scroll arrow).
+    fn item_at(&self, lx: i32, ly: i32) -> Option<usize> {
+        if (self.can_up() && ly < ARROW + 1) || (self.can_down() && ly >= self.h - ARROW - 1) {
+            return None;
+        }
+        menu::item_at(&self.items, self.w, lx, ly + self.scroll)
+    }
+    /// Which arrow band a menu-local y is over: -1 up, 1 down.
+    fn arrow_at(&self, ly: i32) -> i32 {
+        if self.can_up() && ly < ARROW + 1 {
+            -1
+        } else if self.can_down() && ly >= self.h - ARROW - 1 {
+            1
+        } else {
+            0
+        }
+    }
+    fn scroll_by(&mut self, d: i32) -> bool {
+        let n = (self.scroll + d).clamp(0, (self.content_h - self.h).max(0));
+        let moved = n != self.scroll;
+        self.scroll = n;
+        moved
+    }
+    /// Scroll so item i is visible.
+    fn reveal(&mut self, i: usize) {
+        if self.content_h <= self.h {
+            return;
+        }
+        let r = menu::item_rect(&self.items, self.w, i);
+        if r.y - ARROW - 1 < self.scroll {
+            self.scroll_by(r.y - ARROW - 1 - self.scroll);
+        } else if r.bottom() + ARROW + 1 > self.scroll + self.h {
+            self.scroll_by(r.bottom() + ARROW + 1 - self.scroll - self.h);
+        }
+    }
+    /// Top of item i in root pixels.
+    fn item_root_y(&self, i: usize, s: i32) -> i32 {
+        self.y + (menu::item_rect(&self.items, self.w, i).y - self.scroll) * s
+    }
 }
 
 fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32, scale: i32, accent: &Accent, alt_left: Option<i32>) -> Level {
     let (mw, mh) = menu::menu_size(&items);
     let w = mw.max(min_w);
-    let h = mh;
+    let content_h = mh;
+    let mut h = mh;
+    let mut scroll = 0;
     let (sw, sh) = x.screen_size();
     if px + (w + 1) * scale > sw {
         px = match alt_left {
@@ -81,8 +135,20 @@ fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32,
             None => (sw - (w + 1) * scale).max(0),
         };
     }
-    if py + (h + 1) * scale > sh {
-        py = (sh - (h + 1) * scale).max(0);
+    if (content_h + 1) * scale <= sh {
+        py = py.clamp(0, (sh - (h + 1) * scale).max(0));
+    } else {
+        // Taller than the screen: show what fits and scroll the rest, as
+        // the Mac does. A pop-up placed above the top starts scrolled so
+        // its chosen item stays under the pointer.
+        if py < 0 {
+            scroll = -py / scale;
+            py = 0;
+        } else if sh - py < sh * 2 / 5 {
+            py = 0;
+        }
+        h = (sh - py) / scale - 1;
+        scroll = scroll.clamp(0, (content_h - h).max(0));
     }
     let win = x.conn.generate_id().unwrap();
     let _ = x.conn.create_window(
@@ -100,7 +166,7 @@ fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32,
     );
     x.set_atoms(win, x.atoms._NET_WM_WINDOW_TYPE, &[x.atoms._NET_WM_WINDOW_TYPE_DROPDOWN_MENU]);
     let _ = x.conn.map_window(win);
-    let mut lv = Level { items, win, x: px, y: py, w, h, hilite: None, canvas: Canvas::new(w + 1, h + 1), open_sub: None };
+    let mut lv = Level { items, win, x: px, y: py, w, h, hilite: None, canvas: Canvas::new(w + 1, h + 1), open_sub: None, content_h, scroll };
     // Pre-fill the shadow corners with what's under them is not possible
     // without compositing; leave them as the platinum fill.
     paint_level(x, &mut lv, accent, scale);
@@ -109,7 +175,40 @@ fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32,
 
 fn paint_level(x: &X, lv: &mut Level, accent: &Accent, scale: i32) {
     lv.canvas.clear(platinum::gray(0xD));
-    menu::paint_menu(&mut lv.canvas, &lv.items, lv.w, lv.h, lv.hilite, accent, true);
+    if lv.content_h <= lv.h {
+        menu::paint_menu(&mut lv.canvas, &lv.items, lv.w, lv.h, lv.hilite, accent, true);
+    } else {
+        // Paint the whole menu shifted up, then redo the frame and arrows.
+        lv.canvas.oy = -lv.scroll;
+        menu::paint_menu(&mut lv.canvas, &lv.items, lv.w, lv.content_h, lv.hilite, accent, true);
+        lv.canvas.oy = 0;
+        let (w, h) = (lv.w, lv.h);
+        let c = &mut lv.canvas;
+        let g = platinum::gray;
+        let arrow = |c: &mut Canvas, top: i32, up: bool| {
+            c.fill(Rect::new(2, top, w - 4, ARROW), g(0xD));
+            let cx = w / 2;
+            for i in 0..5 {
+                let y = if up { top + 5 + i } else { top + 10 - i };
+                c.hline(cx - i, cx + i, y, platinum::BLACK);
+            }
+        };
+        if lv.scroll > 0 {
+            arrow(c, 1, true);
+        }
+        if lv.scroll + h < lv.content_h {
+            arrow(c, h - ARROW - 1, false);
+        }
+        c.fill(Rect::new(w, 0, 1, h + 1), g(0xD));
+        c.fill(Rect::new(0, h, w + 1, 1), g(0xD));
+        c.outline_xy(0, 0, w - 1, h - 1, platinum::BLACK);
+        c.hline(1, w - 3, 1, platinum::WHITE);
+        c.vline(1, 1, h - 3, platinum::WHITE);
+        c.vline(w - 2, 2, h - 2, g(9));
+        c.hline(2, w - 2, h - 2, g(9));
+        c.vline(w, 2, h, g(2));
+        c.hline(2, w, h, g(2));
+    }
     // The two shadow corners show the menu fill (no compositing): soften
     // them to the desktop-neutral grey rather than leaving black.
     x.put_canvas(lv.win, &lv.canvas, Rect::new(0, 0, lv.w + 1, lv.h + 1), scale);
@@ -158,8 +257,12 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
     let mut levels: Vec<Level> = vec![open_level(x, items.to_vec(), opts.x, opts.y, opts.min_w, s, &accent, None)];
     if let Some(h) = opts.hilite {
         levels[0].hilite = Some(h);
+        levels[0].reveal(h);
         paint_level(x, &mut levels[0], &accent, s);
     }
+    // Where the pointer is, for scrolling long menus while it rests on an arrow.
+    let mut last_ptr: Option<(i32, i32)> = None;
+    let mut last_scroll = Instant::now();
     let grab_win = levels[0].win;
     let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
     for _ in 0..50 {
@@ -192,7 +295,21 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
     };
 
     'outer: loop {
-        x.wait(50);
+        x.wait(30);
+        // Resting on a scroll arrow scrolls the menu.
+        if let Some((rx, ry)) = last_ptr {
+            if last_scroll.elapsed() >= Duration::from_millis(30) {
+                if let Some(lv) = levels.iter_mut().rev().find(|l| l.contains(rx, ry, s).is_some()) {
+                    let (_, ly) = lv.contains(rx, ry, s).unwrap();
+                    let d = lv.arrow_at(ly);
+                    if d != 0 && lv.scroll_by(d * 8) {
+                        last_scroll = Instant::now();
+                        lv.hilite = None;
+                        paint_level(x, lv, &accent, s);
+                    }
+                }
+            }
+        }
         let ev = match x.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => continue,
@@ -214,11 +331,12 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
             }
             Event::MotionNotify(e) => {
                 let (rx, ry) = (e.root_x as i32, e.root_y as i32);
+                last_ptr = Some((rx, ry));
                 // Deepest level under the pointer.
                 let mut over = None;
                 for (li, lv) in levels.iter().enumerate().rev() {
                     if let Some((lx, ly)) = lv.contains(rx, ry, s) {
-                        over = Some((li, menu::item_at(&lv.items, lv.w, lx, ly)));
+                        over = Some((li, lv.item_at(lx, ly)));
                         break;
                     }
                 }
@@ -245,10 +363,9 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                         if let Some(i) = new_h {
                             if levels[li].items[i].submenu.is_some() && levels[li].open_sub != Some(i) {
                                 let parent = &levels[li];
-                                let r = menu::item_rect(&parent.items, parent.w, i);
                                 let sub = parent.items[i].submenu.clone().unwrap_or_default();
                                 let px = parent.x + (parent.w - 2) * s;
-                                let py = parent.y + (r.y - 1) * s;
+                                let py = parent.item_root_y(i, s) - s;
                                 let left = parent.x;
                                 levels[li].open_sub = Some(i);
                                 let lv = open_level(x, sub, px, py, 0, s, &accent, Some(left));
@@ -280,7 +397,17 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
             Event::ButtonPress(e) => {
                 let (rx, ry) = (e.root_x as i32, e.root_y as i32);
                 let inside = levels.iter().any(|l| l.contains(rx, ry, s).is_some());
-                if e.detail >= 4 {
+                if e.detail == 4 || e.detail == 5 {
+                    // The wheel scrolls a long menu.
+                    if let Some(lv) = levels.iter_mut().rev().find(|l| l.contains(rx, ry, s).is_some()) {
+                        if lv.scroll_by(if e.detail == 4 { -48 } else { 48 }) {
+                            lv.hilite = lv.contains(rx, ry, s).and_then(|(lx, ly)| lv.item_at(lx, ly)).filter(|&i| lv.items[i].selectable());
+                            paint_level(x, lv, &accent, s);
+                        }
+                    }
+                    continue;
+                }
+                if e.detail > 5 {
                     continue;
                 }
                 if inside {
@@ -308,7 +435,7 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                 let mut chosen = None;
                 for (li, lv) in levels.iter().enumerate().rev() {
                     if let Some((lx, ly)) = lv.contains(rx, ry, s) {
-                        if let Some(i) = menu::item_at(&lv.items, lv.w, lx, ly) {
+                        if let Some(i) = lv.item_at(lx, ly) {
                             let it = &lv.items[i];
                             if it.selectable() && it.submenu.is_none() {
                                 chosen = Some((li, i));
@@ -319,9 +446,10 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                 }
                 let first_release = !pressed_in_sticky && opts.held;
                 if let Some((li, i)) = chosen {
-                    if first_release && li == 0 && opts.hilite == Some(i) && opened.elapsed() < Duration::from_millis(400) {
+                    if first_release && li == 0 && opts.hilite.is_some() && opened.elapsed() < Duration::from_millis(400) {
                         // A pop-up opened under the pointer: a quick click
-                        // leaves it open instead of re-choosing the item.
+                        // leaves it open instead of choosing an item (a long
+                        // one may have opened with another item there).
                         sticky = true;
                         pressed_in_sticky = true;
                         continue;
@@ -374,6 +502,9 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                         let dir = if ke.key == Key::Up { -1 } else { 1 };
                         let lv = &mut levels[last];
                         lv.hilite = next_selectable(&lv.items, lv.hilite, dir);
+                        if let Some(i) = lv.hilite {
+                            lv.reveal(i);
+                        }
                         snd(Ui::MenuItem);
                         paint_level(x, lv, &accent, s);
                         sticky = true;
@@ -381,9 +512,8 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                     Key::Right => {
                         let lv = &levels[last];
                         if let Some(i) = lv.hilite.filter(|&i| lv.items[i].submenu.is_some()) {
-                            let r = menu::item_rect(&lv.items, lv.w, i);
                             let sub = lv.items[i].submenu.clone().unwrap_or_default();
-                            let (px, py, left) = (lv.x + (lv.w - 2) * s, lv.y + (r.y - 1) * s, lv.x);
+                            let (px, py, left) = (lv.x + (lv.w - 2) * s, lv.item_root_y(i, s) - s, lv.x);
                             levels[last].open_sub = Some(i);
                             let mut nl = open_level(x, sub, px, py, 0, s, &accent, Some(left));
                             nl.hilite = next_selectable(&nl.items, None, 1);
@@ -424,6 +554,7 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                         let lc = c.to_ascii_lowercase();
                         if let Some(i) = lv.items.iter().position(|it| it.selectable() && it.label.to_lowercase().starts_with(lc)) {
                             lv.hilite = Some(i);
+                            lv.reveal(i);
                             paint_level(x, lv, &accent, s);
                             sticky = true;
                         }

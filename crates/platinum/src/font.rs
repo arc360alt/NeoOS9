@@ -51,7 +51,7 @@ impl Glyph {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Font {
     pub name: String,
     pub height: i32,
@@ -61,6 +61,16 @@ pub struct Font {
     accent_gap: i32,
     glyphs: HashMap<char, Glyph>,
     marks: HashMap<String, Vec<Vec<bool>>>,
+    /// Scalable fonts: the outline font and pixel size, to render characters
+    /// outside the pre-made ranges (icons, CJK…) the first time they're drawn.
+    src: Option<(std::sync::Arc<fontdue::Font>, f32)>,
+    lazy: std::sync::Mutex<HashMap<char, Option<&'static Glyph>>>,
+}
+
+impl std::fmt::Debug for Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Font").field("name", &self.name).field("height", &self.height).finish()
+    }
 }
 
 fn parse_char(tok: &str) -> Option<char> {
@@ -270,17 +280,32 @@ impl Font {
     }
 
     pub fn has(&self, c: char) -> bool {
-        self.glyphs.contains_key(&c)
+        self.glyph(c).is_some()
     }
 
+    /// The glyph for `c`. Scalable fonts make glyphs they don't have yet on
+    /// first use, from the font itself or the symbol fallbacks.
     pub fn glyph(&self, c: char) -> Option<&Glyph> {
-        self.glyphs.get(&c)
+        if let Some(g) = self.glyphs.get(&c) {
+            return Some(g);
+        }
+        let (tf, size) = self.src.as_ref()?;
+        if (c as u32) < 0x20 {
+            return None;
+        }
+        let mut m = self.lazy.lock().unwrap();
+        if let Some(g) = m.get(&c) {
+            return *g;
+        }
+        let g = raster_glyph(tf, c, *size).map(|g| &*Box::leak(Box::new(g)));
+        m.insert(c, g);
+        g
     }
 
     fn advance_of(&self, c: char) -> i32 {
         match c {
             '\t' => self.glyphs.get(&' ').map(|g| g.advance * 4).unwrap_or(16),
-            _ => match self.glyphs.get(&c) {
+            _ => match self.glyph(c) {
                 Some(g) => g.advance,
                 None => {
                     if let Some(g) = self.glyphs.get(&c.to_ascii_uppercase()).filter(|_| c.is_ascii()) {
@@ -310,7 +335,7 @@ impl Font {
         let mut l = i32::MAX;
         let mut r = i32::MIN;
         for c in s.chars() {
-            if let Some(g) = self.glyphs.get(&c) {
+            if let Some(g) = self.glyph(c) {
                 if let Some((gl, gr)) = g.ink() {
                     l = l.min(x + gl);
                     r = r.max(x + gr);
@@ -374,7 +399,7 @@ impl Font {
         for c in s.chars() {
             let adv = self.advance_of(c) + if st.bold { 1 } else { 0 };
             if c != ' ' && c != '\t' {
-                let g = match self.glyphs.get(&c) {
+                let g = match self.glyph(c) {
                     Some(g) => g,
                     None => &missing,
                 };
@@ -648,7 +673,7 @@ fn fallback_fonts() -> &'static [std::sync::Arc<fontdue::Font>] {
     static FB: OnceLock<Vec<std::sync::Arc<fontdue::Font>>> = OnceLock::new();
     FB.get_or_init(|| {
         let mut files: Vec<std::path::PathBuf> = vec![];
-        for pat in ["DejaVu Sans", "Noto Sans Symbols2", "Noto Sans Symbols", "Noto Sans Math", "FreeSans", "FreeSerif", "Symbola"] {
+        for pat in ["DejaVu Sans", "Noto Sans Symbols2", "Noto Sans Symbols", "Noto Sans Math", "FreeSans", "FreeSerif", "Symbola", "Symbols Nerd Font Mono", "Symbols Nerd Font", "Noto Sans CJK JP", "Noto Sans Mono CJK JP"] {
             let out = std::process::Command::new("fc-match").args(["-f", "%{file}", pat]).output();
             if let Ok(o) = out {
                 let p = std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
@@ -664,7 +689,11 @@ fn fallback_fonts() -> &'static [std::sync::Arc<fontdue::Font>] {
 
 fn rasterize(face: Face, px: i32) -> Option<Font> {
     let path = face.file()?;
-    let tf = load_ttf(&path)?;
+    rasterize_file(&path, px)
+}
+
+fn rasterize_file(path: &std::path::Path, px: i32) -> Option<Font> {
+    let tf = load_ttf(path)?;
     let size = px as f32;
     let lm = tf.horizontal_line_metrics(size)?;
     let mut f = Font {
@@ -677,27 +706,29 @@ fn rasterize(face: Face, px: i32) -> Option<Font> {
     for &(a, b) in RANGES {
         for cp in a..=b {
             let Some(c) = char::from_u32(cp) else { continue };
-            let src = if c == ' ' || tf.lookup_glyph_index(c) != 0 {
-                &tf
-            } else {
-                match fallback_fonts().iter().find(|f| f.lookup_glyph_index(c) != 0) {
-                    Some(f) => f,
-                    None => continue,
-                }
-            };
-            let (m, cov) = src.rasterize(c, size);
-            let w = m.width as i32;
-            let h = m.height as i32;
-            let rows: Vec<Vec<bool>> = (0..h).map(|y| (0..w).map(|x| cov[(y * w + x) as usize] >= 100).collect()).collect();
-            f.glyphs.insert(
-                c,
-                Glyph { advance: m.advance_width.round() as i32, top: -(m.ymin + h), w, rows, left: m.xmin, alpha: cov },
-            );
+            if let Some(g) = raster_glyph(&tf, c, size) {
+                f.glyphs.insert(c, g);
+            }
         }
     }
+    f.src = Some((tf.clone(), size));
     f.cap = f.glyphs.get(&'H').map(|g| -g.top).unwrap_or(px * 7 / 10);
     f.xheight = f.glyphs.get(&'x').map(|g| -g.top).unwrap_or(px / 2);
     Some(f)
+}
+
+/// One character from `tf`, or from a fallback font that has it.
+fn raster_glyph(tf: &std::sync::Arc<fontdue::Font>, c: char, size: f32) -> Option<Glyph> {
+    let src = if c == ' ' || tf.lookup_glyph_index(c) != 0 {
+        tf
+    } else {
+        fallback_fonts().iter().find(|f| f.lookup_glyph_index(c) != 0)?
+    };
+    let (m, cov) = src.rasterize(c, size);
+    let w = m.width as i32;
+    let h = m.height as i32;
+    let rows: Vec<Vec<bool>> = (0..h).map(|y| (0..w).map(|x| cov[(y * w + x) as usize] >= 100).collect()).collect();
+    Some(Glyph { advance: m.advance_width.round() as i32, top: -(m.ymin + h), w, rows, left: m.xmin, alpha: cov })
 }
 
 /// A bitmap font drawn n times larger.
@@ -719,6 +750,47 @@ fn scaled(base: &Font, n: i32) -> Font {
         f.glyphs.insert(*c, Glyph { advance: g.advance * n, top: g.top * n, w: g.w * n, rows, left: g.left * n, alpha: vec![] });
     }
     f
+}
+
+/// Every installed font family (from fontconfig), sorted by name.
+pub fn families() -> Vec<String> {
+    let Ok(o) = std::process::Command::new("fc-list").args([":", "family"]).output() else { return vec![] };
+    let mut v: Vec<String> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| l.split(',').next())
+        .map(|f| f.trim().replace("\\-", "-"))
+        .filter(|f| !f.is_empty() && !f.starts_with('.'))
+        .collect();
+    v.sort_by_key(|f| f.to_lowercase());
+    v.dedup();
+    v
+}
+
+/// An installed family by name (regular or bold) at `px` pixels, or None if
+/// it isn't a TrueType/OpenType text font. Made once and kept.
+pub fn family_sized(family: &str, bold: bool, px: i32) -> Option<&'static Font> {
+    type Key = (String, bool, i32);
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<Key, Option<&'static Font>>>> = OnceLock::new();
+    let px = px.clamp(6, 144);
+    let key = (family.to_string(), bold, px);
+    let m = CACHE.get_or_init(Default::default);
+    if let Some(f) = m.lock().unwrap().get(&key) {
+        return *f;
+    }
+    let pat = format!("{}{}", family.replace('-', "\\-").replace(':', "\\:"), if bold { ":bold" } else { "" });
+    let file = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", &pat])
+        .output()
+        .ok()
+        .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|p| p.is_file() && matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("ttf" | "otf")));
+    // Symbol-only fonts (Nerd Font symbols, emoji) have no letters to set
+    // text in: None, so callers use a text font (which finds the symbols
+    // through the fallbacks anyway).
+    let has_letters = |p: &std::path::PathBuf| load_ttf(p).map(|t| t.lookup_glyph_index('a') != 0 && t.lookup_glyph_index('0') != 0).unwrap_or(false);
+    let made = file.filter(has_letters).and_then(|p| rasterize_file(&p, px)).map(|f| &*Box::leak(Box::new(f)));
+    m.lock().unwrap().insert(key, made);
+    made
 }
 
 /// The face at (about) `px` pixels. Fonts are made once and kept.

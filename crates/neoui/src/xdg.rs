@@ -319,9 +319,31 @@ pub fn which(prog: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(prog)).find(|p| p.is_file()))
 }
 
-/// The user's terminal, for Terminal=true entries.
+/// The user's terminal, for Terminal=true entries (ends with "-e" or "--"
+/// where the terminal needs it; the command follows).
 pub fn terminal_command() -> Vec<String> {
     let s = platinum::Settings::load();
+    match role_choice(&s, ROLE_TERMINAL) {
+        Choice::Builtin => {
+            if let Ok(exe) = std::env::current_exe() {
+                return vec![exe.to_string_lossy().to_string(), "terminal".into(), "-e".into()];
+            }
+        }
+        Choice::App(e) => {
+            let mut v = e.argv(&[]);
+            match e.exec_program().as_str() {
+                "gnome-terminal" | "kgx" | "ptyxis" => v.push("--".into()),
+                "wezterm" => {
+                    v.truncate(1);
+                    v.extend(["start".into(), "--".into()]);
+                }
+                "kitty" | "foot" => {}
+                _ => v.push("-e".into()),
+            }
+            return v;
+        }
+        Choice::System => {}
+    }
     if let Some(t) = s.get("terminal").filter(|t| !t.is_empty()) {
         let mut v = split_exec(t);
         v.push("-e".into());
@@ -341,14 +363,222 @@ pub fn terminal_command() -> Vec<String> {
 }
 
 pub fn open_terminal() {
+    open_terminal_in(None);
+}
+
+/// Open the preferred terminal, in `dir` (or the home folder).
+pub fn open_terminal_in(dir: Option<&Path>) {
+    let s = platinum::Settings::load();
+    let home = platinum::theme::home();
+    let dir = dir.map(Path::to_path_buf).unwrap_or(home);
+    if let Choice::Builtin = role_choice(&s, ROLE_TERMINAL) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = spawn(&[exe.to_string_lossy().to_string(), "terminal".into(), dir.to_string_lossy().to_string()], dir.to_str());
+            return;
+        }
+    }
     let mut t = terminal_command();
     if t.last().map(|s| s == "-e" || s == "--").unwrap_or(false) {
         t.pop();
     }
-    if t.first().map(|s| s == "wezterm").unwrap_or(false) {
+    if t.first().map(|s| s.ends_with("wezterm")).unwrap_or(false) {
         t.truncate(1);
     }
-    let _ = spawn(&t, None);
+    let _ = spawn(&t, dir.to_str());
+}
+
+// ---- preferred applications -----------------------------------------------------
+
+/// A kind of program the user picks a favourite for.
+pub struct Role {
+    /// Settings key.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// NeoOS's own program for it: (command, name).
+    pub builtin: Option<(&'static str, &'static str)>,
+    /// Desktop-entry category that marks candidates.
+    pub category: &'static str,
+    /// Types it opens (a trailing "/" matches the whole family).
+    pub mimes: &'static [&'static str],
+}
+
+pub const ROLE_BROWSER: &Role = &ROLES[0];
+pub const ROLE_TERMINAL: &Role = &ROLES[2];
+pub const ROLE_FILES: &Role = &ROLES[3];
+pub const ROLE_EDITOR: &Role = &ROLES[4];
+pub const ROLE_IMAGES: &Role = &ROLES[5];
+pub const ROLE_VIDEO: &Role = &ROLES[6];
+pub const ROLE_MUSIC: &Role = &ROLES[7];
+
+pub const ROLES: [Role; 8] = [
+    Role { key: "default-browser", label: "Web Browser", builtin: Some(("browser", "Voyager")), category: "WebBrowser", mimes: &["x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml"] },
+    Role { key: "default-mail", label: "Email", builtin: None, category: "Email", mimes: &["x-scheme-handler/mailto"] },
+    Role { key: "default-terminal", label: "Terminal", builtin: Some(("terminal", "Terminal")), category: "TerminalEmulator", mimes: &[] },
+    Role { key: "default-files", label: "File Browser", builtin: Some(("seeker", "Seeker")), category: "FileManager", mimes: &["inode/directory"] },
+    Role {
+        key: "default-editor",
+        label: "Text Editor",
+        builtin: Some(("scribe", "Scribe")),
+        category: "TextEditor",
+        mimes: &["text/plain", "text/markdown", "text/x-markdown", "text/x-csrc", "text/x-chdr", "text/x-python", "text/x-shellscript", "application/x-shellscript", "application/json", "application/toml", "application/x-yaml", "text/x-log"],
+    },
+    Role {
+        key: "default-images",
+        label: "Picture Viewer",
+        builtin: Some(("media", "Media Player")),
+        category: "",
+        mimes: &["image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "image/tiff", "image/svg+xml", "image/x-icon", "image/avif", "image/heic"],
+    },
+    Role {
+        key: "default-video",
+        label: "Video Player",
+        builtin: Some(("media", "Media Player")),
+        category: "",
+        mimes: &["video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo", "video/mpeg", "video/ogg", "video/x-ms-wmv", "video/x-m4v", "video/3gpp", "video/x-flv"],
+    },
+    Role {
+        key: "default-music",
+        label: "Music Player",
+        builtin: Some(("media", "Media Player")),
+        category: "",
+        mimes: &["audio/mpeg", "audio/flac", "audio/x-flac", "audio/ogg", "audio/x-vorbis+ogg", "audio/opus", "audio/wav", "audio/x-wav", "audio/aac", "audio/mp4", "audio/x-m4a", "audio/x-aiff"],
+    },
+];
+
+/// What the user chose for a role.
+pub enum Choice {
+    /// NeoOS's own program.
+    Builtin,
+    /// Whatever the system would use (xdg-open).
+    System,
+    App(DesktopEntry),
+}
+
+/// The setting value for a role: "builtin", "system" or a desktop-file id.
+pub fn role_setting(s: &platinum::Settings, r: &Role) -> String {
+    let v = s.str_or(r.key, "").to_string();
+    if !v.is_empty() {
+        return v;
+    }
+    // Older settings.
+    if r.key == "default-editor" && !s.bool_or("open-text-in-scribe", true) {
+        return "system".into();
+    }
+    if r.key == "default-terminal" && s.get("terminal").map(|t| !t.is_empty()).unwrap_or(false) {
+        return "system".into();
+    }
+    // The built-in browser needs its web view (a separate, optional build).
+    if r.key == "default-browser" && !webview_installed() {
+        return "system".into();
+    }
+    if r.builtin.is_some() { "builtin".into() } else { "system".into() }
+}
+
+/// Whether Voyager's web view (neoos9-webview) is installed.
+pub fn webview_installed() -> bool {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("neoos9-webview")));
+    here.map(|p| p.is_file()).unwrap_or(false) || which("neoos9-webview").is_some()
+}
+
+pub fn role_choice(s: &platinum::Settings, r: &Role) -> Choice {
+    match role_setting(s, r).as_str() {
+        "builtin" if r.builtin.is_some() => Choice::Builtin,
+        "builtin" | "system" => Choice::System,
+        id => match applications().into_iter().find(|e| e.id == id) {
+            Some(e) => Choice::App(e),
+            None => if r.builtin.is_some() { Choice::Builtin } else { Choice::System },
+        },
+    }
+}
+
+/// Installed programs that can fill a role.
+pub fn role_candidates(r: &Role) -> Vec<DesktopEntry> {
+    applications()
+        .into_iter()
+        .filter(|e| (!r.category.is_empty() && e.categories.iter().any(|c| c == r.category)) || e.mime_types.iter().any(|m| r.mimes.contains(&m.as_str())))
+        .collect()
+}
+
+/// The role that opens a file, from its kind.
+pub fn role_for_path(p: &Path) -> Option<&'static Role> {
+    if p.is_dir() {
+        return Some(ROLE_FILES);
+    }
+    match file_kind(p).0 {
+        "text document" | "source code" => Some(ROLE_EDITOR),
+        "picture" => Some(ROLE_IMAGES),
+        "movie" => Some(ROLE_VIDEO),
+        "sound" => Some(ROLE_MUSIC),
+        _ => None,
+    }
+}
+
+/// Open `args` (files or URLs) with the role's chosen program. False when
+/// the system default should be used instead.
+pub fn launch_role(r: &Role, args: &[String]) -> bool {
+    let s = platinum::Settings::load();
+    match role_choice(&s, r) {
+        Choice::Builtin => {
+            let (cmd, _) = r.builtin.unwrap();
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let mut argv = vec![exe.to_string_lossy().to_string()];
+            if cmd == "seeker" {
+                argv.push("open".into());
+            } else {
+                argv.push(cmd.into());
+            }
+            argv.extend(args.iter().cloned());
+            spawn(&argv, None).is_ok()
+        }
+        Choice::App(e) => {
+            let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+            e.launch(&files).is_ok()
+        }
+        Choice::System => false,
+    }
+}
+
+/// Desktop entries for NeoOS's own programs (so other programs can open
+/// files with them) and the NeoOS-only default-applications list, which
+/// xdg-open and GLib read while XDG_CURRENT_DESKTOP is NeoOS9. Call at log
+/// in and when the choices change.
+pub fn write_default_apps() {
+    let s = platinum::Settings::load();
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy().to_string();
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| platinum::theme::home().join(".local/share"));
+    let apps_dir = data.join("applications");
+    let _ = std::fs::create_dir_all(&apps_dir);
+    let mut own: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in ROLES.iter() {
+        if let Some((cmd, _)) = r.builtin {
+            own.entry(cmd).or_default().extend(r.mimes.iter().copied());
+        }
+    }
+    for (cmd, name, cats) in [("terminal", "NeoOS Terminal", "System;TerminalEmulator;"), ("seeker", "Seeker", "System;FileManager;"), ("scribe", "Scribe", "Utility;TextEditor;"), ("media", "Media Player", "AudioVideo;Player;Viewer;"), ("browser", "Voyager", "Network;WebBrowser;")] {
+        let mimes = own.get(cmd).map(|m| m.join(";") + ";").unwrap_or_default();
+        let run = if cmd == "seeker" { "open".to_string() } else { cmd.to_string() };
+        let field = if cmd == "browser" { "%U" } else { "%F" };
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=\"{exe}\" {run} {field}\nIcon=applications-accessories\nCategories={cats}\nMimeType={mimes}\nOnlyShowIn=NeoOS9;\nNoDisplay=true\n");
+        let p = apps_dir.join(format!("neoos9-{cmd}.desktop"));
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            let _ = std::fs::write(&p, text);
+        }
+    }
+    let mut list = String::from("[Default Applications]\n");
+    for r in ROLES.iter() {
+        let id = match role_choice(&s, r) {
+            Choice::Builtin => format!("neoos9-{}.desktop", r.builtin.unwrap().0),
+            Choice::App(e) => e.id.clone(),
+            Choice::System => continue,
+        };
+        for m in r.mimes {
+            list.push_str(&format!("{m}={id};\n"));
+        }
+    }
+    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| platinum::theme::home().join(".config"));
+    let _ = std::fs::create_dir_all(&cfg);
+    let _ = std::fs::write(cfg.join("neoos9-mimeapps.list"), list);
 }
 
 // ---- application list ------------------------------------------------------
@@ -361,7 +591,9 @@ pub fn applications() -> Vec<DesktopEntry> {
         let apps = dir.join("applications");
         scan_apps(&apps, &apps, &mut seen);
     }
-    let mut v: Vec<DesktopEntry> = seen.into_values().filter(|e| e.visible()).collect();
+    // NeoOS's own programs are listed separately (their entries exist only
+    // so other programs can open files with them).
+    let mut v: Vec<DesktopEntry> = seen.into_values().filter(|e| e.visible() && !e.id.starts_with("neoos9-")).collect();
     v.sort_by_key(|a| a.name.to_lowercase());
     v
 }
@@ -462,6 +694,32 @@ fn index() -> &'static IconIndex {
                 let Ok(rd) = std::fs::read_dir(&tdir) else { continue };
                 for size_dir in rd.flatten() {
                     let sname = size_dir.file_name().to_string_lossy().to_string();
+                    // Flat theme layouts (e.g. breeze/status/24/name.svg).
+                    if ["apps", "places", "devices", "mimetypes", "categories", "status", "actions", "emblems", "preferences", "legacy"].contains(&sname.as_str()) {
+                        let Ok(sizes) = std::fs::read_dir(size_dir.path()) else { continue };
+                        for sd in sizes.flatten() {
+                            let n = sd.file_name().to_string_lossy().to_string();
+                            let size = if n == "scalable" { 0 } else { n.split(['x', '@']).next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1) };
+                            if size < 0 {
+                                continue;
+                            }
+                            let Ok(files) = std::fs::read_dir(sd.path()) else { continue };
+                            for f in files.flatten() {
+                                let p = f.path();
+                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                if ext != "png" && ext != "svg" {
+                                    continue;
+                                }
+                                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                    let e = map.entry(stem.to_string()).or_default();
+                                    if rank == 0 || e.iter().all(|(_, q)| !q.starts_with(base.join(&themes[0]))) {
+                                        e.push((size, p));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let size = if sname.contains("scalable") || sname.contains("symbolic") {
                         if sname.contains("symbolic") {
                             continue;
@@ -493,8 +751,6 @@ fn index() -> &'static IconIndex {
                             }
                         }
                     }
-                    // Flat theme layouts (e.g. <theme>/apps/48/name.svg).
-                    let _ = rank;
                 }
             }
         }
@@ -628,21 +884,14 @@ pub fn open_file(path: &Path) {
             return;
         }
     }
-    // Executables and AppImages run directly.
-    if let Ok(md) = std::fs::metadata(path) {
-        use std::os::unix::fs::PermissionsExt;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if md.is_file() && md.permissions().mode() & 0o111 != 0 && (ext == "appimage" || ext.is_empty()) && is_binary(path) {
-            let _ = spawn(&[path.to_string_lossy().to_string()], path.parent().and_then(|p| p.to_str()));
-            return;
-        }
+    // Programs (binaries, AppImages, scripts) allowed to run, run.
+    if is_executable(path) && is_program(path) {
+        let _ = spawn(&[path.to_string_lossy().to_string()], path.parent().and_then(|p| p.to_str()));
+        return;
     }
-    // Text files open in Scribe, NeoOS's own editor, unless set otherwise.
-    let (kind, _) = file_kind(path);
-    let s = platinum::Settings::load();
-    if (kind == "text document" || kind == "source code") && s.bool_or("open-text-in-scribe", true) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = spawn(&[exe.to_string_lossy().to_string(), "scribe".into(), path.to_string_lossy().to_string()], None);
+    // The preferred program for this kind of file (NeoOS's own by default).
+    if let Some(r) = role_for_path(path) {
+        if launch_role(r, &[path.to_string_lossy().to_string()]) {
             return;
         }
     }
@@ -659,14 +908,34 @@ pub fn open_file(path: &Path) {
     }
 }
 
-fn is_binary(p: &Path) -> bool {
+/// A file with its execute permission on.
+pub fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+/// A program to run when opened: a Linux binary, an AppImage, or a script
+/// with no extension (or .sh, .run, .bin) that names its interpreter.
+pub fn is_program(p: &Path) -> bool {
     use std::io::Read;
+    if !p.is_file() {
+        return false;
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut buf = [0u8; 4];
-    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut buf)).map(|_| &buf == b"\x7fELF" || &buf[..2] == b"#!").unwrap_or(false)
+    let head = std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    if ext == "appimage" || (head && &buf == b"\x7fELF") {
+        return true;
+    }
+    head && &buf[..2] == b"#!" && matches!(ext.as_str(), "" | "sh" | "run" | "bin")
 }
 
 /// Open a URL in the default browser.
 pub fn open_url(url: &str) {
+    let r = if url.starts_with("mailto:") { &ROLES[1] } else { ROLE_BROWSER };
+    if launch_role(r, &[url.to_string()]) {
+        return;
+    }
     for opener in ["xdg-open", "gio"] {
         if which(opener).is_some() {
             let mut argv = vec![opener.to_string()];
@@ -775,4 +1044,30 @@ pub fn format_size(b: u64) -> String {
         return format!("{:.1} GB", g);
     }
     format!("{:.2} TB", g / 1024.0)
+}
+
+/// A folder from ~/.config/user-dirs.dirs ("Downloads", "Pictures", …, by
+/// the XDG key without XDG_/_DIR: DOWNLOAD, PICTURES, …, or the English name).
+pub fn user_dir(name: &str) -> Option<PathBuf> {
+    let home = platinum::theme::home();
+    let key = match name {
+        "Documents" => "DOCUMENTS",
+        "Downloads" => "DOWNLOAD",
+        "Pictures" => "PICTURES",
+        "Music" => "MUSIC",
+        "Videos" | "Movies" => "VIDEOS",
+        "Desktop" => "DESKTOP",
+        other => other,
+    };
+    let t = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).ok()?;
+    for l in t.lines() {
+        if let Some(v) = l.strip_prefix(&format!("XDG_{key}_DIR=")) {
+            let v = v.trim().trim_matches('"').replace("$HOME", &home.to_string_lossy());
+            let p = PathBuf::from(v);
+            if p.is_dir() && p != home {
+                return Some(p);
+            }
+        }
+    }
+    None
 }

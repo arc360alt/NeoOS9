@@ -147,6 +147,9 @@ pub fn run() {
     std::env::set_var("XDG_SESSION_DESKTOP", "neoos9");
     std::env::set_var("DESKTOP_SESSION", "neoos9");
     std::env::set_var("XDG_SESSION_TYPE", "x11");
+    // NeoOS's own programs as the default apps (unless the user chose others).
+    neoui::xdg::write_default_apps();
+    crate::portal::setup();
     if gtk_theme_installed() && std::env::var_os("GTK_THEME").is_none() && platinum::Settings::load().bool_or("theme-gtk", true) {
         std::env::set_var("GTK_THEME", "NeoOS9");
     }

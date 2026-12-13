@@ -60,6 +60,8 @@ pub struct WinState {
     pub(crate) drag_off: i32,
     pub(crate) autofocus_done: bool,
     pub(crate) repeat_at: Option<Instant>,
+    /// A scroll bar sound repeating while it scrolls, and when it last moved.
+    pub(crate) scroll_snd: Option<(Snd, Instant)>,
     /// Areas with their own pointer shape (text fields get the I-beam).
     pub(crate) cursor_rects: Vec<(Rect, platinum::cursors::Shape)>,
     pub(crate) cur_shape: Option<platinum::cursors::Shape>,
@@ -82,6 +84,7 @@ impl Default for WinState {
             drag_off: 0,
             autofocus_done: false,
             repeat_at: None,
+            scroll_snd: None,
             cursor_rects: vec![],
             cur_shape: None,
         }
@@ -943,11 +946,10 @@ impl<'a> Ui<'a> {
         if self.pressed_in(r) {
             self.st.active = Some(id ^ 0x5b);
             let part = g.hit(along);
-            platinum::sound::ui(match part {
-                SbPart::Thumb => Snd::ThumbPress,
-                SbPart::Dec | SbPart::Inc => Snd::ArrowPress,
-                _ => Snd::TrackPress,
-            });
+            // The thumb sounds while it moves (below).
+            if part != SbPart::Thumb {
+                platinum::sound::ui(if matches!(part, SbPart::Dec | SbPart::Inc) { Snd::ArrowPress } else { Snd::TrackPress });
+            }
             if part == SbPart::Thumb {
                 self.st.drag_off = along - g.thumb0;
             }
@@ -958,20 +960,41 @@ impl<'a> Ui<'a> {
         if self.st.active == Some(id ^ 0x5b) && self.st.input.released && self.st.drag_off < 0 && matches!(g.hit(along), SbPart::Dec | SbPart::Inc) {
             platinum::sound::ui(Snd::ArrowRelease);
         }
-        if self.st.active == Some(id ^ 0x5b) && self.st.input.down {
+        let mine = self.st.active == Some(id ^ 0x5b);
+        if mine && self.st.input.down {
             if self.st.drag_off >= 0 {
+                let before = *value;
                 *value = g.value_for(along - self.st.drag_off, max);
                 pressed_part = SbPart::Thumb;
+                if *value != before {
+                    self.scroll_sound(Snd::ThumbPress);
+                }
+                self.frame_in(60);
             } else {
                 let part = g.hit(along);
                 pressed_part = part;
                 if let Some(t) = self.st.repeat_at {
                     if Instant::now() >= t && part != SbPart::Thumb {
+                        let before = *value;
                         self.step_part(part, value, max, page, step);
                         self.st.repeat_at = Some(Instant::now() + std::time::Duration::from_millis(50));
+                        if *value != before {
+                            self.scroll_sound(if matches!(part, SbPart::Dec | SbPart::Inc) { Snd::ArrowPress } else { Snd::TrackPress });
+                        }
                     }
                 }
                 self.frame_in(50);
+            }
+            // Stopped scrolling (held still, or at the end): stop the sound.
+            if let Some((snd, t)) = self.st.scroll_snd {
+                if t.elapsed() > std::time::Duration::from_millis(140) {
+                    platinum::sound::ui_loop(snd, false);
+                    self.st.scroll_snd = None;
+                }
+            }
+        } else if mine || !self.st.input.down {
+            if let Some((snd, _)) = self.st.scroll_snd.take() {
+                platinum::sound::ui_loop(snd, false);
             }
         }
         *value = (*value).clamp(0, max.max(0));
@@ -983,6 +1006,17 @@ impl<'a> Ui<'a> {
             self.again = true;
         }
         *value != old
+    }
+
+    /// Keep a scroll bar sound going while the value keeps changing.
+    fn scroll_sound(&mut self, snd: Snd) {
+        if let Some((old, _)) = self.st.scroll_snd {
+            if old != snd {
+                platinum::sound::ui_loop(old, false);
+            }
+        }
+        platinum::sound::ui_loop(snd, true);
+        self.st.scroll_snd = Some((snd, Instant::now()));
     }
 
     fn step_part(&mut self, part: SbPart, value: &mut i32, max: i32, page: i32, step: i32) {
@@ -1129,7 +1163,9 @@ impl<'a> Ui<'a> {
             let ry = oy + (r.y + self.c.oy + 2 - item_y) * s;
             let opts = crate::menutrack::TrackOpts {
                 x: rx,
-                y: ry.max(0),
+                // Above the screen top is fine: long menus scroll to keep
+                // the chosen item under the pointer.
+                y: ry,
                 min_w: r.w,
                 bar: None,
                 hilite: Some(*sel),
