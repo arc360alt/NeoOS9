@@ -1,0 +1,12 @@
+# Build output
+/target/
+
+# Editors and tools
+*.swp
+*~
+.idea/
+.vscode/
+.DS_Store
+
+# Local Claude Code settings
+.claude/settings.local.json

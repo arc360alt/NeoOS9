@@ -1,0 +1,76 @@
+//! NeoOS 9: one program, many parts. `neoos9 <part> [args]`.
+
+mod apps;
+mod catalog;
+mod fsops;
+mod menubar;
+mod panels;
+mod seeker;
+mod session;
+mod strip;
+mod tray;
+mod wm;
+
+fn usage() {
+    eprintln!(
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n\n  apps: scribe calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu>\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Also allow being called as neoos9-<part> through a symlink.
+    let prog = std::path::Path::new(&args[0]).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let (cmd, rest): (String, Vec<String>) = match prog.strip_prefix("neoos9-") {
+        Some(p) => (p.to_string(), args[1..].to_vec()),
+        None => (args.get(1).cloned().unwrap_or_default(), args.get(2..).map(|a| a.to_vec()).unwrap_or_default()),
+    };
+    match cmd.as_str() {
+        "session" => session::run(),
+        "wm" => wm::run(),
+        "menubar" => menubar::run(),
+        "seeker" | "finder" => seeker::run(rest),
+        "scribe" => apps::scribe::run(rest),
+        "calculator" => apps::calculator::run(),
+        "notepad" => apps::notepad::run(),
+        "stickies" => apps::stickies::run(),
+        "puzzle" => apps::puzzle::run(),
+        "keycaps" => apps::keycaps::run(),
+        "clock" => apps::clock::run(),
+        "launcher" => apps::launcher::run(),
+        "sysinfo" => apps::about::run(true),
+        "about" => apps::about::run(false),
+        "panel" => panels::run(rest),
+        "get-sounds" => {
+            let dir = rest.first().map(std::path::PathBuf::from).unwrap_or_else(|| platinum::theme::data_dir().join("sounds/platinum"));
+            match platinum::sound::download(&dir) {
+                Ok(()) => println!("Platinum sounds installed in {}", dir.display()),
+                Err(e) => {
+                    eprintln!("neoos9: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "cursor-theme" => {
+            let dir = rest.first().map(std::path::PathBuf::from).unwrap_or_else(|| platinum::theme::home().join(".local/share/icons/NeoOS9"));
+            if let Err(e) = platinum::cursors::write_theme(&dir) {
+                eprintln!("neoos9: {e}");
+                std::process::exit(1);
+            }
+        }
+        "open" => {
+            for a in &rest {
+                let p = std::path::Path::new(a);
+                if p.is_dir() {
+                    if !seeker::deliver(&[std::fs::canonicalize(p).unwrap_or(p.to_path_buf()).to_string_lossy().to_string()]) {
+                        { let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into()); let _ = neoui::xdg::spawn(&[exe, "seeker".into(), a.clone()], None); }
+                    }
+                } else {
+                    neoui::xdg::open_file(p);
+                }
+            }
+        }
+        _ => usage(),
+    }
+}

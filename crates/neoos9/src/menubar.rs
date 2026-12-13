@@ -1,0 +1,724 @@
+//! The menu bar: the NeoOS menu, the frontmost application's menus, the
+//! clock and the Application menu.
+
+use crate::catalog::{self, AppInfo};
+use crate::strip::{self, Strip};
+use crate::tray::Tray;
+use neoui::menutrack::{self, BarContext, TrackOpts, TrackResult};
+use neoui::xdg::{self, DesktopEntry};
+use neoui::{App, Cx, Menu, MenuItem, Ui, WinId, WinKind, WindowSpec};
+use platinum::font;
+use platinum::menu::{self as pmenu, BAR_H};
+use platinum::{icons, Canvas, Image, Rect, BLACK, WHITE};
+use std::path::PathBuf;
+use std::time::Instant;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+
+const FOLDERS: &[&str] = &["Internet", "Office", "Graphics", "Sound & Video", "Games", "Development", "Education", "Utilities", "System", "Other"];
+
+#[derive(Clone)]
+struct Title {
+    /// Highlight span, logical.
+    x0: i32,
+    x1: i32,
+    ink_x: i32,
+    label: String,
+    icon: Option<Image>,
+}
+
+struct MenuBar {
+    win: WinId,
+    w: i32,
+    active: u32,
+    active_menus: Vec<Menu>,
+    active_ours: bool,
+    active_desktop: bool,
+    info: AppInfo,
+    apps: Vec<DesktopEntry>,
+    apps_loaded: Instant,
+    open: Option<usize>,
+    show_date: bool,
+    logo: Image,
+    tray: Option<Tray>,
+    strip: Option<Strip>,
+}
+
+/// The menu bar's colour as an X pixel (tray icons sit on it).
+const BAR_PIXEL: u32 = 0xDDDDDD;
+
+pub fn run() {
+    neoui::run("Menu Bar", "NeoOS9-MenuBar", None, |cx| {
+        let (sw, _) = cx.x.screen_size();
+        let w = sw / cx.scale;
+        let win = cx.open_window(WindowSpec::new("Menu Bar", w, BAR_H).kind(WinKind::Dock).at(0, 0).fixed());
+        let root = cx.x.root;
+        let _ = cx.x.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
+        // Warm the icon cache in the background.
+        std::thread::spawn(|| {
+            for e in xdg::applications() {
+                let _ = e.icon_image(16);
+            }
+        });
+        cx.set_timer(1000);
+        let mut mb = MenuBar {
+            win,
+            w,
+            active: 0,
+            active_menus: vec![],
+            active_ours: false,
+            active_desktop: false,
+            info: AppInfo { name: "Seeker".into(), icon: icons::icon("neo-logo", 16) },
+            apps: xdg::applications(),
+            apps_loaded: Instant::now(),
+            open: None,
+            show_date: false,
+            logo: icons::logo(16),
+            tray: None,
+            strip: None,
+        };
+        mb.tray = Tray::start(&cx.x, win, 16 * cx.scale, BAR_PIXEL);
+        mb.apply_strip(cx);
+        mb.refresh_active(cx);
+        mb
+    });
+}
+
+fn local_tm() -> libc::tm {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    }
+}
+
+pub fn format_time(s: &platinum::Settings, tm: &libc::tm) -> String {
+    let (h, m, sec) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
+    let mut out = if s.clock_24h() {
+        format!("{h:02}:{m:02}")
+    } else {
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{m:02}")
+    };
+    if s.clock_seconds() {
+        out.push_str(&format!(":{sec:02}"));
+    }
+    if !s.clock_24h() {
+        out.push_str(if h < 12 { " AM" } else { " PM" });
+    }
+    out
+}
+
+pub fn format_date(tm: &libc::tm, long: bool) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let d = DAYS[(tm.tm_wday as usize) % 7];
+    let mo = MONTHS[(tm.tm_mon as usize) % 12];
+    if long {
+        format!("{d}, {mo} {}, {}", tm.tm_mday, tm.tm_year + 1900)
+    } else {
+        format!("{} {} {}", &d[..3], &mo[..3], tm.tm_mday)
+    }
+}
+
+impl MenuBar {
+    /// Open, close or update the Control Strip from settings, and put the
+    /// tray icons where they belong.
+    fn apply_strip(&mut self, cx: &mut Cx) {
+        let want = cx.settings.bool_or("control-strip", true);
+        if want && self.strip.is_none() {
+            self.strip = Some(Strip::open(cx));
+        }
+        let in_strip = want && cx.settings.str_or("tray-location", "auto") != "menubar";
+        let host = match (&self.strip, in_strip) {
+            (Some(st), true) => st.win,
+            _ => self.win,
+        };
+        if let Some(t) = &mut self.tray {
+            t.set_host(&cx.x, host, 16 * cx.scale, BAR_PIXEL);
+        }
+        if !want {
+            if let Some(st) = self.strip.take() {
+                cx.close(st.win);
+            }
+        }
+        if let Some(st) = &mut self.strip {
+            st.reload(&cx.settings);
+            cx.redraw(st.win);
+        }
+        cx.redraw(self.win);
+    }
+
+    /// Tray icons shown in `host`.
+    fn tray_count(&self, host: WinId) -> usize {
+        self.tray.as_ref().filter(|t| t.host() == host).map(|t| t.visible()).unwrap_or(0)
+    }
+
+    fn strip_ui(&mut self, ui: &mut Ui) {
+        let Some(win) = self.strip.as_ref().map(|s| s.win) else { return };
+        let n = self.tray_count(win);
+        let Some(st) = &mut self.strip else { return };
+        let (pos, chosen) = st.ui(ui, n);
+        if let Some(t) = self.tray.as_mut().filter(|t| t.host() == win) {
+            t.place(&ui.cx.x, &pos);
+        }
+        let Some(id) = chosen else { return };
+        match id.as_str() {
+            "cs.collapse" => {
+                if let Some(st) = &mut self.strip {
+                    st.toggle(ui.cx, n);
+                }
+            }
+            "cs.side" => {
+                let right = self.strip.as_ref().map(|s| s.right).unwrap_or(false);
+                crate::apps::change_settings(ui.cx, |s| s.set("control-strip-side", if right { "left" } else { "right" }));
+            }
+            _ => {
+                if !strip::command(ui.cx, &id) {
+                    self.choose(ui.cx, 0, 2, &[], &id, &[]);
+                }
+            }
+        }
+        ui.changed();
+    }
+
+    fn refresh_apps(&mut self) {
+        if self.apps_loaded.elapsed().as_secs() > 20 {
+            self.apps = xdg::applications();
+            self.apps_loaded = Instant::now();
+        }
+    }
+
+    fn refresh_active(&mut self, cx: &mut Cx) {
+        let x = &cx.x;
+        let a = x.atoms;
+        let active = x.get_window_prop(x.root, a._NET_ACTIVE_WINDOW).unwrap_or(0);
+        if active != self.active && active != 0 {
+            let _ = x.conn.change_window_attributes(active, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
+        }
+        self.active = active;
+        let types = if active != 0 { x.get_prop_u32s(active, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM) } else { vec![] };
+        self.active_desktop = types.contains(&a._NET_WM_WINDOW_TYPE_DESKTOP);
+        let menus = if active != 0 { x.get_string(active, a._NEOOS9_MENUS) } else { None };
+        self.active_ours = menus.is_some();
+        self.active_menus = menus.map(|m| neoui::app::parse_menus(&m)).unwrap_or_default();
+        self.info = if active == 0 { AppInfo { name: "Seeker".into(), icon: icons::icon("neo-logo", 16) } } else { catalog::app_info(x, active, &self.apps) };
+        if self.info.icon.is_none() {
+            self.info.icon = icons::icon("application", 16);
+        }
+        cx.redraw(self.win);
+    }
+
+    /// Menus to show for the frontmost application.
+    fn app_menus(&self) -> Vec<Menu> {
+        if self.active_ours && !self.active_menus.is_empty() {
+            return self.active_menus.clone();
+        }
+        if self.active == 0 || self.active_desktop {
+            return vec![
+                Menu::new("File", vec![MenuItem::new("mb.seeker", "New Seeker Window").key("N")]),
+                Menu::new("Special", power_items()),
+            ];
+        }
+        let name = &self.info.name;
+        vec![
+            Menu::new(
+                "File",
+                vec![
+                    MenuItem::new("mb.win.close", "Close Window").key("W"),
+                    MenuItem::sep(),
+                    MenuItem::new("mb.app.quit", &format!("Quit {name}")).key("Q"),
+                ],
+            ),
+            Menu::new(
+                "Window",
+                vec![
+                    MenuItem::new("mb.win.collapse", "Collapse"),
+                    MenuItem::new("mb.win.zoom", "Zoom"),
+                    MenuItem::new("mb.win.fullscreen", "Full Screen"),
+                    MenuItem::sep(),
+                    MenuItem::new("mb.win.collapse_all", "Collapse All Windows"),
+                    MenuItem::new("mb.win.expand_all", "Expand All Windows"),
+                ],
+            ),
+        ]
+    }
+
+    fn logo_menu(&mut self) -> Vec<MenuItem> {
+        self.refresh_apps();
+        let mut items = vec![MenuItem::new("mb.about", "About This Computer").icon(Some(self.logo.clone())), MenuItem::sep()];
+        // Installed applications, by folder.
+        let mut folders: Vec<MenuItem> = vec![];
+        let fold16 = icons::icon("folder", 16);
+        let app16 = icons::icon("application", 16);
+        for f in FOLDERS {
+            let apps: Vec<MenuItem> = self
+                .apps
+                .iter()
+                .filter(|e| e.folder() == *f)
+                .map(|e| MenuItem::new(&format!("mb.app:{}", e.id), &e.name).icon(e.icon_image(16).or_else(|| app16.clone())))
+                .collect();
+            if !apps.is_empty() {
+                folders.push(MenuItem::new("", f).icon(fold16.clone()).sub(apps));
+            }
+        }
+        let builtin_apps: Vec<MenuItem> = catalog::BUILTINS
+            .iter()
+            .filter(|b| matches!(b.kind, catalog::Kind::App) && b.id != "about")
+            .map(|b| MenuItem::new(&format!("mb.builtin:{}", b.id), b.name).icon(Some(catalog::icon(b, 16))))
+            .collect();
+        folders.insert(0, MenuItem::new("", "NeoOS").icon(icons::icon("system-folder", 16)).sub(builtin_apps));
+        items.push(MenuItem::new("", "Applications").icon(icons::icon("applications-folder", 16)).sub(folders));
+        let panels: Vec<MenuItem> = catalog::panels().map(|b| MenuItem::new(&format!("mb.builtin:{}", b.id), b.name).icon(Some(catalog::icon(b, 16)))).collect();
+        items.push(MenuItem::new("", "Control Panels").icon(icons::icon("control-panels", 16)).sub(panels));
+        let recent: Vec<MenuItem> = xdg::recent_apps()
+            .iter()
+            .filter_map(|id| self.apps.iter().find(|e| &e.id == id))
+            .map(|e| MenuItem::new(&format!("mb.app:{}", e.id), &e.name).icon(e.icon_image(16).or_else(|| app16.clone())))
+            .collect();
+        if !recent.is_empty() {
+            items.push(MenuItem::new("", "Recent Applications").icon(icons::icon("sf-favorites", 16)).sub(recent));
+        }
+        items.push(MenuItem::sep());
+        for b in catalog::accessories() {
+            items.push(MenuItem::new(&format!("mb.builtin:{}", b.id), b.name).icon(Some(catalog::icon(b, 16))));
+        }
+        items.push(MenuItem::new("mb.terminal", "Terminal").icon(icons::icon("ext-generic", 16)));
+        items.push(MenuItem::new("mb.builtin:seeker", "Seeker").icon(icons::icon("neo-logo", 16)));
+        // The user's own items.
+        let dir = menu_items_dir();
+        let mut extra: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .map(|rd| rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect())
+            .unwrap_or_default();
+        extra.sort();
+        if !extra.is_empty() {
+            items.push(MenuItem::sep());
+            for (name, path) in extra {
+                let label = name.trim_end_matches(".desktop").to_string();
+                let (label, icon) = if name.ends_with(".desktop") {
+                    match DesktopEntry::parse(&path, &name) {
+                        Some(e) => (e.name.clone(), e.icon_image(16)),
+                        None => (label, None),
+                    }
+                } else if path.is_dir() {
+                    (label, icons::icon("folder", 16))
+                } else {
+                    (label.clone(), icons::icon(xdg::file_kind(&path).1, 16))
+                };
+                items.push(MenuItem::new(&format!("mb.item:{}", path.display()), &label).icon(icon.or_else(|| app16.clone())));
+            }
+        }
+        items
+    }
+
+    fn application_menu(&self, cx: &Cx) -> (Vec<MenuItem>, Vec<u32>) {
+        let x = &cx.x;
+        let a = x.atoms;
+        let stack = x.get_prop_u32s(x.root, a._NET_CLIENT_LIST_STACKING, AtomEnum::WINDOW);
+        let hidden: Vec<String> = x.get_string(x.root, a._NEOOS9_HIDDEN_APPS).unwrap_or_default().lines().map(String::from).collect();
+        // One entry per application class, topmost window first.
+        let mut seen: Vec<(String, u32)> = vec![];
+        for &w in stack.iter().rev() {
+            let types = x.get_prop_u32s(w, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
+            if types.contains(&a._NET_WM_WINDOW_TYPE_DOCK) || types.contains(&a._NET_WM_WINDOW_TYPE_NOTIFICATION) || types.contains(&a._NET_WM_WINDOW_TYPE_SPLASH) {
+                continue;
+            }
+            let (_, class) = x.window_class(w);
+            if !seen.iter().any(|(c, _)| *c == class) {
+                seen.push((class, w));
+            }
+        }
+        let active_class = x.window_class(self.active).1;
+        let mut items = vec![
+            MenuItem::new("mb.hide", &format!("Hide {}", self.info.name)).key("H").enabled(self.active != 0 && !self.active_desktop),
+            MenuItem::new("mb.hide_others", "Hide Others"),
+            MenuItem::new("mb.show_all", "Show All").enabled(!hidden.is_empty()),
+            MenuItem::sep(),
+        ];
+        let mut targets = vec![];
+        let mut app_items: Vec<(String, MenuItem, u32)> = vec![];
+        for (class, w) in &seen {
+            let info = catalog::app_info(x, *w, &self.apps);
+            let is_hidden = hidden.contains(class);
+            let mut icon = info.icon.or_else(|| icons::icon("application", 16));
+            if is_hidden {
+                icon = icon.map(|i| i.ghosted());
+            }
+            let it = MenuItem::new(&format!("mb.activate:{}", w), &info.name).icon(icon).checked(*class == active_class);
+            app_items.push((info.name.to_lowercase(), it, *w));
+        }
+        app_items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, it, w) in app_items {
+            items.push(it);
+            targets.push(w);
+        }
+        (items, targets)
+    }
+
+    fn layout(&self, cx: &Cx) -> (Vec<Title>, Rect, Rect) {
+        let f = font::system();
+        let w = self.w;
+        let mut titles = vec![Title { x0: 5, x1: 39, ink_x: 15, label: String::new(), icon: Some(self.logo.clone()) }];
+        // The Application menu and the clock on the right.
+        let name = f.truncate(&self.info.name, 150);
+        let name_w = f.width(&name);
+        let app_x1 = w - 6;
+        let app_x0 = app_x1 - (16 + 6 + name_w) - 14;
+        let app_r = Rect::new(app_x0, 0, app_x1 - app_x0 + 1, BAR_H);
+        let tm = local_tm();
+        let clock = if cx.settings.clock_visible() {
+            let mut t = format_time(&cx.settings, &tm);
+            if self.show_date || cx.settings.clock_show_date() {
+                t = format!("{}  {}", format_date(&tm, false), t);
+            }
+            t
+        } else {
+            String::new()
+        };
+        let cw = f.width(&clock);
+        let tray_n = self.tray_count(self.win) as i32;
+        let tray_w = if tray_n > 0 { tray_n * 20 + 6 } else { 0 };
+        let clock_r = Rect::new(app_x0 - 14 - cw - tray_w, 0, cw + 8, BAR_H);
+        let mut ink = 43;
+        for m in self.app_menus() {
+            let iw = f.ink_width(&m.title).max(4);
+            let x1 = ink + iw - 1 + 10;
+            if x1 > clock_r.x - 10 {
+                break;
+            }
+            titles.push(Title { x0: ink - 10, x1, ink_x: ink, label: m.title.clone(), icon: None });
+            ink += iw + 16;
+        }
+        titles.push(Title { x0: app_x0, x1: app_x1, ink_x: app_x0 + 7 + 16 + 6, label: name, icon: self.info.icon.clone() });
+        (titles, clock_r, app_r)
+    }
+
+    fn paint(&self, c: &mut Canvas, cx: &Cx) {
+        let f = font::system();
+        pmenu::paint_bar(c, self.w);
+        let (titles, clock_r, _) = self.layout(cx);
+        let accent = cx.accent;
+        let n = titles.len();
+        for (i, t) in titles.iter().enumerate() {
+            let open = self.open == Some(i);
+            if open {
+                pmenu::paint_title_hilite(c, t.x0, t.x1, &accent);
+            }
+            let col = if open { WHITE } else { BLACK };
+            if i == 0 {
+                c.image(&self.logo, t.ink_x, 2);
+            } else if i == n - 1 {
+                if let Some(ic) = &t.icon {
+                    c.image(ic, t.x0 + 7, 2);
+                }
+                f.draw(c, t.ink_x, 14, &t.label, col);
+            } else {
+                f.draw_ink_at(c, t.ink_x, 14, &t.label, col);
+            }
+        }
+        let tm = local_tm();
+        if cx.settings.clock_visible() {
+            let mut t = format_time(&cx.settings, &tm);
+            if self.show_date || cx.settings.clock_show_date() {
+                t = format!("{}  {}", format_date(&tm, false), t);
+            }
+            f.draw(c, clock_r.x + 4, 14, &t, BLACK);
+        }
+    }
+
+    fn paint_now(&self, cx: &Cx) {
+        let mut c = Canvas::new(self.w, BAR_H);
+        self.paint(&mut c, cx);
+        cx.x.put_canvas(self.win, &c, Rect::new(0, 0, self.w, BAR_H), cx.scale);
+        cx.x.flush();
+    }
+
+    fn menu_for(&mut self, i: usize, cx: &Cx, n: usize) -> (Vec<MenuItem>, Vec<u32>) {
+        if i == 0 {
+            (self.logo_menu(), vec![])
+        } else if i == n - 1 {
+            self.application_menu(cx)
+        } else {
+            (self.app_menus().get(i - 1).map(|m| m.items.clone()).unwrap_or_default(), vec![])
+        }
+    }
+
+    fn track_from(&mut self, cx: &mut Cx, start: usize) {
+        let s = cx.scale;
+        let (titles, _, _) = self.layout(cx);
+        let n = titles.len();
+        let spans: Vec<(i32, i32)> = titles.iter().map(|t| (t.x0 * s, t.x1 * s)).collect();
+        let mut cur = start;
+        let mut sticky = false;
+        let mut held = true;
+        loop {
+            self.open = Some(cur);
+            self.paint_now(cx);
+            let (items, targets) = self.menu_for(cur, cx, n);
+            if items.is_empty() {
+                break;
+            }
+            let t = &titles[cur];
+            let (mw, _) = pmenu::menu_size(&items);
+            let mx = if cur == n - 1 { (t.x1 + 1 - mw).max(0) } else { t.x0 };
+            let opts = TrackOpts {
+                x: mx * s,
+                y: (BAR_H - 1) * s,
+                min_w: 0,
+                bar: Some(BarContext { titles: &spans, current: cur, bar_h: BAR_H * s }),
+                hilite: None,
+                accent: cx.accent,
+                scale: s,
+                blinks: cx.settings.menu_blinks(),
+                held,
+                sticky,
+            };
+            match menutrack::track(&cx.x, &items, opts) {
+                TrackResult::Chosen(path) => {
+                    self.open = None;
+                    self.paint_now(cx);
+                    let id = menutrack::item_at_path(&items, &path).map(|i| i.id.clone()).unwrap_or_default();
+                    self.choose(cx, cur, n, &path, &id, &targets);
+                    break;
+                }
+                TrackResult::Switch(next, st) => {
+                    cur = next;
+                    sticky = st;
+                    held = !st;
+                }
+                TrackResult::Cancelled => break,
+            }
+        }
+        let _ = cx.x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        self.open = None;
+        self.paint_now(cx);
+        cx.redraw(self.win);
+    }
+
+    fn choose(&mut self, cx: &mut Cx, menu: usize, n: usize, path: &[usize], id: &str, _targets: &[u32]) {
+        let x = cx.x.clone();
+        let a = x.atoms;
+        // The frontmost NeoOS application's own menus.
+        if menu > 0 && menu < n - 1 && self.active_ours && !self.active_menus.is_empty() {
+            let mut data = [(menu - 1) as u32, path[0] as u32, 0, 0, 0];
+            for (k, &p) in path.iter().skip(1).take(3).enumerate() {
+                data[2 + k] = p as u32 + 1;
+            }
+            let ev = ClientMessageEvent::new(32, self.active, a._NEOOS9_MENU_CMD, data);
+            let _ = x.conn.send_event(false, self.active, EventMask::NO_EVENT, ev);
+            x.flush();
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("mb.app:") {
+            if let Some(e) = self.apps.iter().find(|e| e.id == rest) {
+                let _ = e.launch(&[]);
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("mb.builtin:") {
+            catalog::launch(rest);
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("mb.item:") {
+            open_item(&PathBuf::from(rest));
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("mb.activate:") {
+            if let Ok(w) = rest.parse::<u32>() {
+                x.wm_request(w, a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+            }
+            return;
+        }
+        match id {
+            "mb.about" => catalog::launch("about"),
+            "mb.terminal" => xdg::open_terminal(),
+            "mb.seeker" => catalog::launch("seeker"),
+            "mb.hide" => x.wm_request(self.active, a._NEOOS9_HIDE_APP, [self.active, 0, 0, 0, 0]),
+            "mb.hide_others" => x.wm_request(self.active, a._NEOOS9_HIDE_OTHERS, [self.active, 0, 0, 0, 0]),
+            "mb.show_all" => x.wm_request(x.root, a._NEOOS9_SHOW_ALL, [0; 5]),
+            "mb.win.close" => x.wm_request(self.active, a._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]),
+            "mb.app.quit" => {
+                // Close every window of the application.
+                let class = x.window_class(self.active).1;
+                for w in x.get_prop_u32s(x.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW) {
+                    if x.window_class(w).1 == class {
+                        x.wm_request(w, a._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]);
+                    }
+                }
+            }
+            "mb.win.collapse" => x.wm_request(self.active, a._NET_WM_STATE, [2, a._NET_WM_STATE_SHADED, 0, 2, 0]),
+            "mb.win.zoom" => x.wm_request(self.active, a._NET_WM_STATE, [2, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT, 2, 0]),
+            "mb.win.fullscreen" => x.wm_request(self.active, a._NET_WM_STATE, [2, a._NET_WM_STATE_FULLSCREEN, 0, 2, 0]),
+            "mb.win.collapse_all" => x.wm_request(x.root, a._NEOOS9_WM_CMD, [2, 0, 0, 0, 0]),
+            "mb.win.expand_all" => x.wm_request(x.root, a._NEOOS9_WM_CMD, [3, 0, 0, 0, 0]),
+            "power.sleep" => {
+                if let Err(e) = catalog::sleep() {
+                    cx.alert(None, "err", "stop", "The computer could not go to sleep.", &e, &["OK"]);
+                }
+            }
+            "power.restart" => cx.alert(None, "restart", "caution", "Are you sure you want to restart your computer now?", "Any unsaved work in open applications may be lost.", &["Restart", "Cancel"]),
+            "power.shutdown" => cx.alert(None, "shutdown", "caution", "Are you sure you want to shut down your computer now?", "", &["Shut Down", "Cancel", "Sleep", "Restart"]),
+            "power.logout" => cx.alert(None, "logout", "caution", "Are you sure you want to log out?", "Your applications will be closed.", &["Log Out", "Cancel"]),
+            _ => {}
+        }
+    }
+}
+
+pub fn power_items() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("power.sleep", "Sleep"),
+        MenuItem::new("power.restart", "Restart…"),
+        MenuItem::new("power.shutdown", "Shut Down…"),
+        MenuItem::sep(),
+        MenuItem::new("power.logout", "Log Out…").key("shift+Q"),
+    ]
+}
+
+/// Handle the result of a power confirmation alert. Shared with Seeker.
+pub fn power_result(cx: &mut Cx, tag: &str, button: usize) {
+    let r = match (tag, button) {
+        ("shutdown", 0) => catalog::shut_down(),
+        ("shutdown", 2) | ("sleep", 0) => catalog::sleep(),
+        ("shutdown", 3) | ("restart", 0) => catalog::restart(),
+        ("logout", 0) => {
+            catalog::log_out(&cx.x);
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    if let Err(e) = r {
+        cx.alert(None, "err", "stop", "NeoOS could not do that.", &format!("{e}\nYou may need permission to manage power (for example, elogind or polkit)."), &["OK"]);
+    }
+}
+
+pub fn menu_items_dir() -> PathBuf {
+    platinum::theme::config_dir().join("menu-items")
+}
+
+/// Open something from the NeoOS menu's own items.
+pub fn open_item(p: &std::path::Path) {
+    if p.extension().and_then(|e| e.to_str()) == Some("desktop") {
+        if let Some(e) = DesktopEntry::parse(p, &p.file_name().unwrap_or_default().to_string_lossy()) {
+            let _ = e.launch(&[]);
+            return;
+        }
+    }
+    if p.is_dir() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = xdg::spawn(&[exe.to_string_lossy().to_string(), "open".into(), p.to_string_lossy().to_string()], None);
+        }
+        return;
+    }
+    xdg::open_file(p);
+}
+
+impl App for MenuBar {
+    fn ui(&mut self, ui: &mut Ui) {
+        if self.strip.as_ref().map(|s| s.win) == Some(ui.win) {
+            self.strip_ui(ui);
+            return;
+        }
+        self.paint(ui.c, ui.cx);
+        // Tray icons between the clock and the Application menu.
+        let n = self.tray_count(self.win) as i32;
+        if n > 0 {
+            let (_, _, app_r) = self.layout(ui.cx);
+            let s = ui.cx.scale;
+            let x0 = app_r.x - n * 20 - 4;
+            let pos: Vec<(i32, i32)> = (0..n).map(|k| ((x0 + k * 20 + 2) * s, 2 * s)).collect();
+            if let Some(t) = &mut self.tray {
+                t.place(&ui.cx.x, &pos);
+            }
+        }
+        if ui.pressed() {
+            let (mx, my) = ui.mouse();
+            if my < BAR_H {
+                let (titles, clock_r, _) = self.layout(ui.cx);
+                if let Some(i) = titles.iter().position(|t| mx >= t.x0 && mx <= t.x1) {
+                    ui.cancel_press();
+                    self.track_from(ui.cx, i);
+                    self.paint(ui.c, ui.cx);
+                } else if clock_r.contains(mx, my) {
+                    self.show_date = !self.show_date;
+                    ui.changed();
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Cx) {
+        cx.redraw(self.win);
+        let tm = local_tm();
+        let ms = if cx.settings.clock_seconds() { 1000 - (now_ms() % 1000) } else { (60 - tm.tm_sec as u64) * 1000 };
+        cx.set_timer(ms.max(200));
+    }
+
+    fn alert_result(&mut self, cx: &mut Cx, tag: &str, button: usize) {
+        power_result(cx, tag, button);
+    }
+
+    fn x_event(&mut self, cx: &mut Cx, ev: &Event) -> bool {
+        if let Some(t) = &mut self.tray {
+            match t.handle(&cx.x, ev) {
+                Some(changed) => {
+                    if changed {
+                        cx.redraw(self.win);
+                        if let Some(st) = &self.strip {
+                            cx.redraw(st.win);
+                        }
+                    }
+                    return true;
+                }
+                None => {}
+            }
+        }
+        let a = cx.x.atoms;
+        match ev {
+            Event::PropertyNotify(e) => {
+                if e.window == cx.x.root {
+                    if e.atom == a._NET_ACTIVE_WINDOW {
+                        self.refresh_active(cx);
+                        return true;
+                    }
+                } else if e.window == self.active && (e.atom == a._NEOOS9_MENUS || e.atom == a._NET_WM_NAME || e.atom == a._NEOOS9_APP_NAME) {
+                    self.refresh_active(cx);
+                    return true;
+                }
+                false
+            }
+            Event::ConfigureNotify(e) if e.window == cx.x.root => {
+                let w = e.width as i32 / cx.scale;
+                if w != self.w {
+                    self.w = w;
+                    cx.resize(self.win, w, BAR_H);
+                    let s = cx.scale as u32;
+                    cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, BAR_H as u32 * s, 0, 0, 0, 0, 0, 0, w as u32 * s, 0, 0]);
+                }
+                if let Some(st) = &mut self.strip {
+                    st.screen_changed();
+                    cx.redraw(st.win);
+                }
+                true
+            }
+            Event::DestroyNotify(e) if e.window == self.active => {
+                self.refresh_active(cx);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn settings_changed(&mut self, cx: &mut Cx) {
+        cx.set_timer(10);
+        self.apply_strip(cx);
+    }
+
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}

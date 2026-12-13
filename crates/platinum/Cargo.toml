@@ -1,0 +1,10 @@
+[package]
+name = "platinum"
+description = "Platinum (Mac OS 8/9 style) pixel drawing, fonts, icons and theme for NeoOS 9"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+png.workspace = true
+fontdue = "0.9"

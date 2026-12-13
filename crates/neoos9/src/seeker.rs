@@ -1,0 +1,2447 @@
+//! Seeker: the desktop and the file browser (the NeoOS Finder).
+//!
+//! Spatial windows (one per folder, remembering where they were), icon
+//! and list views, the desktop with disks and the Trash, drag and drop,
+//! Get Info, Find, and the Special menu.
+
+use crate::catalog;
+use platinum::sound::{ui as snd, Ui as Snd};
+use crate::fsops::{self, Progress, Volume};
+use neoui::xdg::{self, DesktopEntry};
+use neoui::{App, Cx, Key, Menu, MenuItem, TextBuf, Ui, WinId, WinKind, WindowSpec};
+use platinum::font;
+use platinum::widgets as pw;
+use platinum::{gray, icons, Canvas, Image, Rect, BLACK, WHITE};
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+use x11rb::connection::Connection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+
+const CELL_W: i32 = 84;
+const CELL_H: i32 = 64;
+const HEADER_H: i32 = 21;
+const COLHDR_H: i32 = 18;
+const ROW_H: i32 = 19;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Loc {
+    Dir(PathBuf),
+    Apps,
+    Panels,
+    Trash,
+    Desktop,
+}
+
+impl Loc {
+    fn key(&self) -> String {
+        match self {
+            Loc::Dir(p) => format!("dir:{}", p.display()),
+            Loc::Apps => "apps".into(),
+            Loc::Panels => "panels".into(),
+            Loc::Trash => "trash".into(),
+            Loc::Desktop => "desktop".into(),
+        }
+    }
+    fn parse(s: &str) -> Option<Loc> {
+        Some(match s {
+            "apps" => Loc::Apps,
+            "panels" => Loc::Panels,
+            "trash" => Loc::Trash,
+            "desktop" => Loc::Desktop,
+            _ => Loc::Dir(PathBuf::from(s.strip_prefix("dir:")?)),
+        })
+    }
+    /// The real folder items are stored in, if any.
+    fn dir(&self) -> Option<PathBuf> {
+        match self {
+            Loc::Dir(p) => Some(p.clone()),
+            Loc::Trash => Some(fsops::trash_files()),
+            Loc::Desktop => Some(desktop_dir()),
+            _ => None,
+        }
+    }
+    fn title(&self) -> String {
+        match self {
+            Loc::Dir(p) => {
+                if p == Path::new("/") {
+                    platinum::Settings::load().str_or("disk-name", "NeoOS HD").to_string()
+                } else {
+                    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+                }
+            }
+            Loc::Apps => "Applications".into(),
+            Loc::Panels => "Control Panels".into(),
+            Loc::Trash => "Trash".into(),
+            Loc::Desktop => "Desktop".into(),
+        }
+    }
+}
+
+fn desktop_dir() -> PathBuf {
+    let home = platinum::theme::home();
+    // XDG user dirs, if configured.
+    if let Ok(t) = std::fs::read_to_string(home.join(".config/user-dirs.dirs")) {
+        for l in t.lines() {
+            if let Some(v) = l.strip_prefix("XDG_DESKTOP_DIR=") {
+                let v = v.trim_matches('"').replace("$HOME", &home.to_string_lossy());
+                return PathBuf::from(v);
+            }
+        }
+    }
+    home.join("Desktop")
+}
+
+#[derive(Clone)]
+enum Target {
+    Path(PathBuf),
+    Loc(Loc),
+    App(Box<DesktopEntry>),
+    Builtin(&'static str),
+    Volume(Volume),
+}
+
+#[derive(Clone)]
+struct Item {
+    key: String,
+    name: String,
+    target: Target,
+    is_dir: bool,
+    size: u64,
+    mtime: i64,
+    kind: String,
+    icon32: Image,
+    icon16: Image,
+    alias: bool,
+}
+
+impl Item {
+    fn path(&self) -> Option<&Path> {
+        match &self.target {
+            Target::Path(p) => Some(p),
+            Target::Volume(v) => Some(&v.mount),
+            _ => None,
+        }
+    }
+    /// Where dropped things go when dropped on this item.
+    fn drop_dir(&self) -> Option<PathBuf> {
+        match &self.target {
+            Target::Path(p) if self.is_dir => Some(p.clone()),
+            Target::Volume(v) => Some(v.mount.clone()),
+            Target::Loc(Loc::Trash) => Some(fsops::trash_files()),
+            Target::Loc(l) => l.dir(),
+            _ => None,
+        }
+    }
+    fn movable(&self) -> bool {
+        matches!(self.target, Target::Path(_))
+    }
+}
+
+fn item_for_path(p: &Path, name: &str, apps: &[DesktopEntry]) -> Item {
+    let lmd = std::fs::symlink_metadata(p);
+    let alias = lmd.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let md = std::fs::metadata(p).ok().or_else(|| lmd.ok());
+    let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = md.as_ref().map(|m| m.mtime()).unwrap_or(0);
+    let home = platinum::theme::home();
+    let (kind, icon_name): (String, &str) = if is_dir {
+        let icon = if p == home {
+            "home-folder"
+        } else if name == "Applications" {
+            "applications-folder"
+        } else if p.starts_with(platinum::theme::config_dir()) || name == ".config" {
+            "sf-preferences"
+        } else {
+            "folder"
+        };
+        ("folder".into(), icon)
+    } else {
+        let (k, i) = xdg::file_kind(p);
+        (k.into(), i)
+    };
+    let mut icon32 = icons::icon_or_doc(icon_name, 32);
+    let mut icon16 = icons::icon_or_doc(icon_name, 16);
+    let mut display = name.to_string();
+    if name.ends_with(".desktop") {
+        if let Some(e) = DesktopEntry::parse(p, name) {
+            display = e.name.clone();
+            if let Some(i) = e.icon_image(32) {
+                icon32 = i;
+            }
+            if let Some(i) = e.icon_image(16) {
+                icon16 = i;
+            }
+            let _ = apps;
+            return Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir: false, size, mtime, kind: "application".into(), icon32, icon16, alias };
+        }
+    }
+    let exec = md.as_ref().map(|m| m.permissions().mode() & 0o111 != 0 && !is_dir).unwrap_or(false);
+    let kind = if exec && kind == "document" {
+        icon32 = icons::icon_or_doc("application", 32);
+        icon16 = icons::icon_or_doc("application", 16);
+        "application program".to_string()
+    } else {
+        kind
+    };
+    let kind = if alias { format!("alias") } else { kind };
+    Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir, size, mtime, kind, icon32, icon16, alias }
+}
+
+fn special(key: &str, name: &str, target: Target, icon: &str) -> Item {
+    let is_dir = matches!(target, Target::Loc(_) | Target::Volume(_));
+    Item {
+        key: key.into(),
+        name: name.into(),
+        target,
+        is_dir,
+        size: 0,
+        mtime: 0,
+        kind: if is_dir { "folder".into() } else { "application".into() },
+        icon32: icons::icon_or_doc(icon, 32),
+        icon16: icons::icon_or_doc(icon, 16),
+        alias: false,
+    }
+}
+
+fn volume_item(v: &Volume) -> Item {
+    let icon = if v.optical {
+        "optical"
+    } else if v.removable {
+        "zip"
+    } else {
+        "disk"
+    };
+    let mut it = special(&format!("::vol:{}", v.mount.display()), &v.name, Target::Volume(v.clone()), icon);
+    it.kind = "disk".into();
+    it
+}
+
+fn trash_item() -> Item {
+    let full = fsops::trash_count() > 0;
+    special("::trash", "Trash", Target::Loc(Loc::Trash), if full { "trash-full" } else { "trash-empty" })
+}
+
+fn load_loc(loc: &Loc, show_hidden: bool, apps: &[DesktopEntry]) -> Vec<Item> {
+    let mut v = vec![];
+    match loc {
+        Loc::Apps => {
+            for b in catalog::BUILTINS.iter().filter(|b| b.kind != catalog::Kind::Panel && b.id != "about") {
+                let mut it = special(&format!("::builtin:{}", b.id), b.name, Target::Builtin(b.id), b.icon);
+                it.icon32 = catalog::icon(b, 32);
+                it.icon16 = catalog::icon(b, 16);
+                it.kind = "application".into();
+                v.push(it);
+            }
+            v.push(special("::panels", "Control Panels", Target::Loc(Loc::Panels), "control-panels"));
+            for e in apps {
+                let mut it = special(&format!("::app:{}", e.id), &e.name, Target::App(Box::new(e.clone())), "application");
+                if let Some(i) = e.icon_image(32) {
+                    it.icon32 = i;
+                }
+                if let Some(i) = e.icon_image(16) {
+                    it.icon16 = i;
+                }
+                it.kind = e.folder().to_lowercase().to_string() + " application";
+                v.push(it);
+            }
+        }
+        Loc::Panels => {
+            for b in catalog::panels() {
+                let mut it = special(&format!("::builtin:{}", b.id), b.name, Target::Builtin(b.id), b.icon);
+                it.icon32 = catalog::icon(b, 32);
+                it.icon16 = catalog::icon(b, 16);
+                it.kind = "control panel".into();
+                v.push(it);
+            }
+        }
+        Loc::Desktop => {
+            for vol in fsops::volumes() {
+                v.push(volume_item(&vol));
+            }
+            let home = platinum::theme::home();
+            let mut h = item_for_path(&home, "Home", apps);
+            h.key = "::home".into();
+            h.name = std::env::var("USER").map(|u| format!("{u}'s Home")).unwrap_or_else(|_| "Home".into());
+            v.push(h);
+            v.push(special("::apps", "Applications", Target::Loc(Loc::Apps), "applications-folder"));
+            let dd = desktop_dir();
+            let _ = std::fs::create_dir_all(&dd);
+            v.extend(read_dir_items(&dd, show_hidden, apps));
+            v.push(trash_item());
+        }
+        Loc::Trash => {
+            v.extend(read_dir_items(&fsops::trash_files(), true, apps));
+        }
+        Loc::Dir(p) => v.extend(read_dir_items(p, show_hidden, apps)),
+    }
+    v
+}
+
+fn read_dir_items(p: &Path, show_hidden: bool, apps: &[DesktopEntry]) -> Vec<Item> {
+    let mut v = vec![];
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && !show_hidden {
+                continue;
+            }
+            v.push(item_for_path(&e.path(), &name, apps));
+        }
+    }
+    v
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Icons,
+    List,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Name,
+    Date,
+    Size,
+    Kind,
+}
+
+struct Press {
+    key: Option<String>,
+    x: i32,
+    y: i32,
+    was_selected: bool,
+    on_label: bool,
+}
+
+struct Folder {
+    id: WinId,
+    loc: Loc,
+    desktop: bool,
+    items: Vec<Item>,
+    view: View,
+    sort: Sort,
+    sel: HashSet<String>,
+    pos: HashMap<String, (i32, i32)>,
+    scroll: (i32, i32),
+    rename: Option<(String, TextBuf)>,
+    rename_at: Option<(String, Instant)>,
+    expanded: HashSet<PathBuf>,
+    children: HashMap<PathBuf, Vec<Item>>,
+    stamp: Option<SystemTime>,
+    free: Option<(u64, u64)>,
+    press: Option<Press>,
+    marquee: Option<(i32, i32, i32, i32)>,
+    type_buf: (String, Instant),
+    size: (i32, i32),
+}
+
+enum Act {
+    Open(Item),
+    Info(Item),
+    Transfer { paths: Vec<PathBuf>, dest: PathBuf, copy: bool },
+    Trash(Vec<PathBuf>),
+    Rename(PathBuf, String),
+    Dropped { from: WinId, keys: Vec<String>, res: neoui::DragResult, press: (i32, i32) },
+    Eject(Volume),
+    Menu(String),
+    SavePositions,
+}
+
+struct InfoWin {
+    id: WinId,
+    item: Item,
+    name: TextBuf,
+    size: Arc<Mutex<Option<(u64, u64)>>>,
+    locked: bool,
+}
+
+struct FindWin {
+    id: WinId,
+    query: TextBuf,
+    results: Arc<Mutex<(Vec<PathBuf>, bool)>>,
+    list: neoui::ListState,
+    stop: Arc<AtomicBool>,
+    icons: Vec<Image>,
+    shown: usize,
+}
+
+struct Job {
+    id: WinId,
+    p: Arc<Mutex<Progress>>,
+    refresh: Vec<WinId>,
+}
+
+pub struct Seeker {
+    folders: Vec<Folder>,
+    infos: Vec<InfoWin>,
+    finds: Vec<FindWin>,
+    jobs: Vec<Job>,
+    owner: u32,
+    apps: Vec<DesktopEntry>,
+    clip_files: Vec<PathBuf>,
+    bg: Option<(String, i32, i32, Image)>,
+    show_hidden: bool,
+    win_state: HashMap<String, (i32, i32, i32, i32, View, Sort)>,
+    positions: HashMap<String, HashMap<String, (i32, i32)>>,
+    last_scan: Instant,
+    mounts_sig: String,
+    trash_full: bool,
+}
+
+// ---- persistence --------------------------------------------------------------
+
+fn state_path() -> PathBuf {
+    platinum::theme::config_dir().join("seeker-windows")
+}
+fn pos_path() -> PathBuf {
+    platinum::theme::config_dir().join("seeker-positions")
+}
+
+impl Seeker {
+    fn load_state(&mut self) -> Vec<Loc> {
+        let mut open = vec![];
+        if let Ok(t) = std::fs::read_to_string(state_path()) {
+            for l in t.lines() {
+                let f: Vec<&str> = l.split('\t').collect();
+                if f.len() < 8 {
+                    continue;
+                }
+                let n = |i: usize| f[i].parse::<i32>().unwrap_or(0);
+                let view = if f[5] == "list" { View::List } else { View::Icons };
+                let sort = match f[6] {
+                    "date" => Sort::Date,
+                    "size" => Sort::Size,
+                    "kind" => Sort::Kind,
+                    _ => Sort::Name,
+                };
+                self.win_state.insert(f[0].to_string(), (n(1), n(2), n(3), n(4), view, sort));
+                if f[7] == "1" {
+                    if let Some(l) = Loc::parse(f[0]) {
+                        open.push(l);
+                    }
+                }
+            }
+        }
+        if let Ok(t) = std::fs::read_to_string(pos_path()) {
+            for l in t.lines() {
+                let f: Vec<&str> = l.split('\t').collect();
+                if f.len() == 4 {
+                    let (x, y) = (f[2].parse().unwrap_or(0), f[3].parse().unwrap_or(0));
+                    self.positions.entry(f[0].to_string()).or_default().insert(f[1].to_string(), (x, y));
+                }
+            }
+        }
+        open
+    }
+
+    fn save_state(&mut self, cx: &Cx) {
+        for f in &self.folders {
+            if f.desktop {
+                continue;
+            }
+            let (x, y) = cx.window_origin(f.id);
+            self.win_state.insert(f.loc.key(), (x, y, f.size.0, f.size.1, f.view, f.sort));
+        }
+        let open: HashSet<String> = self.folders.iter().filter(|f| !f.desktop).map(|f| f.loc.key()).collect();
+        let mut out = String::new();
+        for (k, (x, y, w, h, v, s)) in &self.win_state {
+            let view = if *v == View::List { "list" } else { "icons" };
+            let sort = match s {
+                Sort::Name => "name",
+                Sort::Date => "date",
+                Sort::Size => "size",
+                Sort::Kind => "kind",
+            };
+            out.push_str(&format!("{k}\t{x}\t{y}\t{w}\t{h}\t{view}\t{sort}\t{}\n", if open.contains(k) { 1 } else { 0 }));
+        }
+        let _ = std::fs::create_dir_all(platinum::theme::config_dir());
+        let _ = std::fs::write(state_path(), out);
+        for f in &self.folders {
+            self.positions.insert(f.loc.key(), f.pos.clone());
+        }
+        let mut pos = String::new();
+        for (loc, m) in &self.positions {
+            for (k, (x, y)) in m {
+                pos.push_str(&format!("{loc}\t{k}\t{x}\t{y}\n"));
+            }
+        }
+        let _ = std::fs::write(pos_path(), pos);
+    }
+}
+
+// ---- entry point -------------------------------------------------------------------
+
+/// Hand paths to a running Seeker. Returns false if none is running.
+pub fn deliver(paths: &[String]) -> bool {
+    let Ok(x) = neoui::X::connect() else { return false };
+    let a = x.atoms;
+    let owner = x.conn.get_selection_owner(a._NEOOS9_SEEKER).ok().and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0);
+    if owner == 0 {
+        return false;
+    }
+    let msg = if paths.is_empty() { "::activate".to_string() } else { paths.join("\n") };
+    let _ = x.conn.change_property8(PropMode::APPEND, owner, a._NEOOS9_OPEN, a.UTF8_STRING, format!("{msg}\n").as_bytes());
+    x.flush();
+    true
+}
+
+pub fn run(args: Vec<String>) {
+    let paths: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).map(|a| std::fs::canonicalize(a).map(|p| p.to_string_lossy().to_string()).unwrap_or(a.clone())).collect();
+    if deliver(&paths) {
+        return;
+    }
+    neoui::run("Seeker", "NeoOS9-Seeker", Some(icons::logo(32)), move |cx| {
+        let x = cx.x.clone();
+        let owner = x.conn.generate_id().unwrap();
+        let _ = x.conn.create_window(0, owner, x.root, -10, -10, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE));
+        let _ = x.conn.set_selection_owner(owner, x.atoms._NEOOS9_SEEKER, x11rb::CURRENT_TIME);
+        let _ = x.conn.change_window_attributes(x.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
+        let mut s = Seeker {
+            folders: vec![],
+            infos: vec![],
+            finds: vec![],
+            jobs: vec![],
+            owner,
+            apps: vec![],
+            clip_files: vec![],
+            bg: None,
+            show_hidden: cx.settings.bool_or("show-hidden", false),
+            win_state: HashMap::new(),
+            positions: HashMap::new(),
+            last_scan: Instant::now(),
+            mounts_sig: String::new(),
+            trash_full: fsops::trash_count() > 0,
+        };
+        let reopen = s.load_state();
+        s.mounts_sig = mounts_sig();
+        let (sw, sh) = x.screen_size();
+        let (sw, sh) = (sw / cx.scale, sh / cx.scale);
+        let id = cx.open_window(WindowSpec::new("Desktop", sw, sh).kind(WinKind::Desktop).at(0, 0).bg(gray(6)));
+        s.add_folder(cx, id, Loc::Desktop, true);
+        if cx.settings.bool_or("seeker-restore-windows", true) {
+            for l in reopen {
+                if matches!(&l, Loc::Dir(p) if !p.exists()) {
+                    continue;
+                }
+                s.open_loc(cx, l);
+            }
+        }
+        for p in paths {
+            s.open_path(cx, Path::new(&p));
+        }
+        cx.set_timer(1500);
+        s
+    });
+}
+
+fn mounts_sig() -> String {
+    fsops::volumes().iter().map(|v| v.mount.display().to_string()).collect::<Vec<_>>().join("|")
+}
+
+impl Seeker {
+    fn apps(&mut self) -> &[DesktopEntry] {
+        if self.apps.is_empty() {
+            self.apps = xdg::applications();
+        }
+        &self.apps
+    }
+
+    fn add_folder(&mut self, cx: &mut Cx, id: WinId, loc: Loc, desktop: bool) {
+        let state = self.win_state.get(&loc.key()).copied();
+        let mut f = Folder {
+            id,
+            loc: loc.clone(),
+            desktop,
+            items: vec![],
+            view: state.map(|s| s.4).unwrap_or(if matches!(loc, Loc::Apps | Loc::Panels) { View::Icons } else { View::Icons }),
+            sort: state.map(|s| s.5).unwrap_or(Sort::Name),
+            sel: HashSet::new(),
+            pos: self.positions.get(&loc.key()).cloned().unwrap_or_default(),
+            scroll: (0, 0),
+            rename: None,
+            rename_at: None,
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+            stamp: None,
+            free: None,
+            press: None,
+            marquee: None,
+            type_buf: (String::new(), Instant::now()),
+            size: cx.size(id),
+        };
+        if matches!(loc, Loc::Apps) {
+            let _ = self.apps();
+        }
+        f.reload(&self.apps, self.show_hidden);
+        self.folders.push(f);
+    }
+
+    fn open_loc(&mut self, cx: &mut Cx, loc: Loc) {
+        if let Some(f) = self.folders.iter().find(|f| f.loc == loc && !f.desktop) {
+            cx.activate(f.id);
+            return;
+        }
+        let title = loc.title();
+        let st = self.win_state.get(&loc.key()).copied();
+        let n = self.folders.len() as i32;
+        let (x, y, w, h) = match st {
+            Some((x, y, w, h, _, _)) if w > 100 && h > 80 => (x, y, w, h),
+            _ => (110 + (n % 6) * 22, 60 + (n % 6) * 22, 460, 300),
+        };
+        let icon = match &loc {
+            Loc::Trash => icons::icon("trash-empty", 32),
+            Loc::Apps => icons::icon("applications-folder", 32),
+            _ => icons::icon("folder", 32),
+        };
+        let id = cx.open_window(WindowSpec::new(&title, w, h).at(x, y).min(200, 120).icon(icon));
+        self.add_folder(cx, id, loc, false);
+    }
+
+    fn open_path(&mut self, cx: &mut Cx, p: &Path) {
+        if p.as_os_str() == "::activate" {
+            if let Some(f) = self.folders.iter().find(|f| !f.desktop) {
+                cx.activate(f.id);
+            } else {
+                self.open_loc(cx, Loc::Dir(platinum::theme::home()));
+            }
+            return;
+        }
+        if p.is_dir() {
+            self.open_loc(cx, Loc::Dir(p.to_path_buf()));
+        } else if p.exists() {
+            // Reveal: open the parent with the file selected.
+            if let Some(parent) = p.parent() {
+                self.open_loc(cx, Loc::Dir(parent.to_path_buf()));
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if let Some(f) = self.folders.iter_mut().find(|f| f.loc == Loc::Dir(parent.to_path_buf())) {
+                    f.sel = [name].into_iter().collect();
+                }
+            }
+        }
+    }
+
+    fn open_item(&mut self, cx: &mut Cx, it: &Item) {
+        match &it.target {
+            Target::Path(p) => {
+                if it.is_dir {
+                    let real = std::fs::canonicalize(p).unwrap_or(p.clone());
+                    self.open_loc(cx, Loc::Dir(real));
+                } else if fsops::trash_files().starts_with(p.parent().unwrap_or(Path::new(""))) && p.starts_with(fsops::trash_files()) {
+                    cx.alert(None, "info", "note", &format!("“{}” is in the Trash.", it.name), "To use it, drag it out of the Trash first, or choose Put Away from the File menu.", &["OK"]);
+                } else {
+                    snd(Snd::Launch);
+                    xdg::open_file(p);
+                }
+            }
+            Target::Loc(l) => self.open_loc(cx, l.clone()),
+            Target::App(e) => {
+                snd(Snd::Launch);
+                let _ = e.launch(&[]);
+            }
+            Target::Builtin(id) => {
+                snd(Snd::Launch);
+                catalog::launch(id)
+            }
+            Target::Volume(v) => self.open_loc(cx, Loc::Dir(v.mount.clone())),
+        }
+    }
+
+    fn folder_idx(&self, id: WinId) -> Option<usize> {
+        self.folders.iter().position(|f| f.id == id)
+    }
+
+    fn refresh_all(&mut self) {
+        let apps = self.apps.clone();
+        for f in self.folders.iter_mut() {
+            f.reload(&apps, self.show_hidden);
+        }
+    }
+
+    fn open_info(&mut self, cx: &mut Cx, it: Item) {
+        if let Some(i) = self.infos.iter().find(|i| i.item.key == it.key && i.item.path() == it.path()) {
+            cx.activate(i.id);
+            return;
+        }
+        let size = Arc::new(Mutex::new(None));
+        if let Some(p) = it.path().map(|p| p.to_path_buf()) {
+            let s2 = size.clone();
+            std::thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let r = fsops::tree_size(&p, &stop);
+                *s2.lock().unwrap() = Some(r);
+            });
+        }
+        let locked = it.path().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.permissions().mode() & 0o200 == 0).unwrap_or(false);
+        let n = self.infos.len() as i32;
+        let id = cx.open_window(WindowSpec::new(&format!("{} Info", it.name), 300, 330).fixed().at(160 + n * 20, 80 + n * 20));
+        cx.set_timer(300);
+        self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked });
+    }
+
+    fn open_find(&mut self, cx: &mut Cx) {
+        let id = cx.open_window(WindowSpec::new("Find", 480, 360).min(360, 240));
+        self.finds.push(FindWin {
+            id,
+            query: TextBuf::new(""),
+            results: Arc::new(Mutex::new((vec![], false))),
+            list: neoui::ListState::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            icons: vec![],
+            shown: 0,
+        });
+    }
+
+    fn start_transfer(&mut self, cx: &mut Cx, paths: Vec<PathBuf>, dest: PathBuf, copy: bool) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.parent() != Some(dest.as_path()) || copy).filter(|p| !dest.starts_with(p)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        snd(Snd::Drop);
+        // Quick same-disk moves happen right away.
+        if !copy && paths.iter().all(|p| fsops::same_device(p, &dest)) {
+            let mut err = None;
+            for p in &paths {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let target = dest.join(&name);
+                if target.exists() {
+                    err = Some(format!("An item named “{name}” already exists in this location."));
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(p, &target) {
+                    err = Some(format!("“{name}” could not be moved: {e}"));
+                }
+            }
+            if let Some(e) = err {
+                cx.alert(None, "err", "caution", &e, "", &["OK"]);
+            }
+            self.refresh_all();
+            cx.redraw_all();
+            return;
+        }
+        let p = fsops::start_transfer(paths, dest, !copy);
+        let (sw, _) = cx.x.screen_size();
+        let id = cx.open_window(WindowSpec::new("", 380, 110).kind(WinKind::Dialog).fixed().at(sw / cx.scale / 2 - 190, 140).no_close());
+        self.jobs.push(Job { id, p, refresh: vec![] });
+        cx.set_timer(100);
+    }
+
+    fn trash_paths(&mut self, cx: &mut Cx, paths: Vec<PathBuf>) {
+        let mut errs = vec![];
+        for p in &paths {
+            if p.starts_with(fsops::trash_files()) {
+                continue;
+            }
+            if let Err(e) = fsops::trash(p) {
+                errs.push(format!("{}: {e}", p.display()));
+            }
+        }
+        if !errs.is_empty() {
+            cx.alert(None, "err", "stop", "Some items could not be moved to the Trash.", &errs.join("\n"), &["OK"]);
+        } else {
+            snd(Snd::Trash);
+        }
+        self.refresh_all();
+        cx.redraw_all();
+    }
+
+    fn selected_items(&self, win: WinId) -> Vec<Item> {
+        match self.folder_idx(win) {
+            Some(i) => {
+                let f = &self.folders[i];
+                f.all_items().into_iter().filter(|it| f.sel.contains(&it.key)).collect()
+            }
+            None => vec![],
+        }
+    }
+
+    fn handle(&mut self, cx: &mut Cx, win: WinId, act: Act) {
+        match act {
+            Act::Open(it) => self.open_item(cx, &it),
+            Act::Info(it) => self.open_info(cx, it),
+            Act::Transfer { paths, dest, copy } => self.start_transfer(cx, paths, dest, copy),
+            Act::Trash(paths) => self.trash_paths(cx, paths),
+            Act::Eject(v) => {
+                snd(Snd::DiskEject);
+                if let Err(e) = fsops::eject(&v) {
+                    cx.alert(None, "err", "stop", &format!("The disk “{}” could not be ejected.", v.name), &e, &["OK"]);
+                }
+                self.refresh_all();
+            }
+            Act::Rename(p, new) => {
+                let new = new.trim().replace('/', ":");
+                if new.is_empty() {
+                    return;
+                }
+                let dest = p.parent().unwrap_or(Path::new("/")).join(&new);
+                if dest == p {
+                    return;
+                }
+                if dest.exists() {
+                    cx.alert(None, "err", "caution", &format!("The name “{new}” is already taken."), "Please use a different name.", &["OK"]);
+                } else if let Err(e) = std::fs::rename(&p, &dest) {
+                    cx.alert(None, "err", "stop", "The item could not be renamed.", &e.to_string(), &["OK"]);
+                } else if let Some(i) = self.folder_idx(win) {
+                    let f = &mut self.folders[i];
+                    let oldk = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    if let Some(pos) = f.pos.remove(&oldk) {
+                        f.pos.insert(new.clone(), pos);
+                    }
+                    f.sel = [new].into_iter().collect();
+                }
+                self.refresh_all();
+            }
+            Act::Dropped { from, keys, res, press } => self.dropped(cx, from, keys, res, press),
+            Act::Menu(id) => self.menu(cx, win, &id),
+            Act::SavePositions => self.save_state(cx),
+        }
+        cx.redraw_all();
+    }
+
+    fn dropped(&mut self, cx: &mut Cx, from: WinId, keys: Vec<String>, res: neoui::DragResult, press: (i32, i32)) {
+        if res.cancelled {
+            return;
+        }
+        let Some(src_i) = self.folder_idx(from) else { return };
+        let src_items: Vec<Item> = self.folders[src_i].all_items().into_iter().filter(|i| keys.contains(&i.key)).collect();
+        let paths: Vec<PathBuf> = src_items.iter().filter(|i| i.movable()).filter_map(|i| i.path().map(|p| p.to_path_buf())).collect();
+        let Some(target) = res.target else { return };
+        let Some(ti) = self.folder_idx(target) else {
+            // Dropped on another program: nothing to do without XDND.
+            return;
+        };
+        let s = cx.scale;
+        let (ox, oy) = cx.window_origin(target);
+        let (lx, ly) = (res.root_x / s - ox, res.root_y / s - oy);
+        let on = self.folders[ti].item_at(lx, ly).filter(|it| !keys.contains(&it.key) || ti != src_i);
+        // Dropped on a disk, folder or the Trash?
+        if let Some(it) = on {
+            if let Target::Loc(Loc::Trash) = it.target {
+                // Dragging a disk to the Trash ejects it.
+                for i in &src_items {
+                    if let Target::Volume(v) = &i.target {
+                        if v.removable {
+                            let v = v.clone();
+                            self.handle(cx, from, Act::Eject(v));
+                        }
+                    }
+                }
+                if !paths.is_empty() {
+                    self.trash_paths(cx, paths);
+                }
+                return;
+            }
+            if let Some(dir) = it.drop_dir() {
+                if !paths.is_empty() {
+                    let copy = res.copy || !paths.iter().all(|p| fsops::same_device(p, &dir));
+                    self.start_transfer(cx, paths, dir, copy);
+                }
+                return;
+            }
+            if let Target::App(e) = &it.target {
+                let _ = e.launch(&paths);
+                return;
+            }
+        }
+        if ti == src_i {
+            // Rearrange icons within the window.
+            let f = &mut self.folders[ti];
+            if f.view == View::Icons {
+                let (dx, dy) = (lx - press.0, ly - press.1);
+                for k in &keys {
+                    if let Some(&(x, y)) = f.layout_pos(k) {
+                        f.pos.insert(k.clone(), (x + dx, y + dy));
+                    }
+                }
+                f.fix_overlaps(&keys);
+                self.save_state(cx);
+            }
+            return;
+        }
+        let Some(dir) = self.folders[ti].loc.dir() else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let copy = res.copy || !paths.iter().all(|p| fsops::same_device(p, &dir));
+        // Place the items where they were dropped.
+        {
+            let f = &mut self.folders[ti];
+            let (sx, sy) = f.scroll;
+            for (k, p) in paths.iter().enumerate() {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                f.pos.insert(name, (lx + sx - CELL_W / 2 + k as i32 * 12, ly + sy - 20 + k as i32 * 12));
+            }
+        }
+        self.start_transfer(cx, paths, dir, copy);
+    }
+
+    fn special_menu(&self) -> Menu {
+        let mut items = vec![MenuItem::new("s.empty_trash", "Empty Trash…").enabled(self.trash_full), MenuItem::sep(), MenuItem::new("s.eject", "Eject").key("E"), MenuItem::sep()];
+        items.extend(crate::menubar::power_items());
+        Menu::new("Special", items)
+    }
+
+    fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
+        let sel = self.selected_items(win);
+        let fi = self.folder_idx(win).or_else(|| self.folders.iter().position(|f| f.desktop));
+        let cur_dir = fi.and_then(|i| self.folders[i].loc.dir());
+        match id {
+            "s.new_window" => self.open_loc(cx, Loc::Dir(platinum::theme::home())),
+            "s.new_folder" => {
+                if let Some(d) = cur_dir {
+                    match fsops::new_folder(&d) {
+                        Ok(p) => {
+                            snd(Snd::NewFolder);
+                            self.refresh_all();
+                            if let Some(i) = fi {
+                                let f = &mut self.folders[i];
+                                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                                f.sel = [name.clone()].into_iter().collect();
+                                let mut b = TextBuf::new(&name);
+                                b.select_all();
+                                f.rename = Some((name, b));
+                            }
+                        }
+                        Err(e) => cx.alert(None, "err", "stop", "The folder could not be created.", &e.to_string(), &["OK"]),
+                    }
+                }
+            }
+            "s.open" => {
+                for it in sel {
+                    self.open_item(cx, &it);
+                }
+            }
+            "s.close" => {
+                if let Some(i) = self.folder_idx(win) {
+                    if !self.folders[i].desktop {
+                        self.close(cx, win);
+                    }
+                } else {
+                    self.close(cx, win);
+                }
+            }
+            "s.close_all" => {
+                let ids: Vec<WinId> = self.folders.iter().filter(|f| !f.desktop).map(|f| f.id).collect();
+                for id in ids {
+                    self.close(cx, id);
+                }
+            }
+            "s.info" => {
+                for it in sel {
+                    self.open_info(cx, it);
+                }
+            }
+            "s.duplicate" => {
+                for it in sel {
+                    if let (Target::Path(p), true) = (&it.target, it.movable()) {
+                        if let Err(e) = fsops::duplicate(p) {
+                            cx.alert(None, "err", "stop", "The item could not be duplicated.", &e.to_string(), &["OK"]);
+                        }
+                    }
+                }
+                self.refresh_all();
+            }
+            "s.alias" => {
+                for it in sel {
+                    if let Some(p) = it.path() {
+                        let _ = fsops::make_alias(p);
+                    }
+                }
+                self.refresh_all();
+            }
+            "s.trash" => {
+                let mut paths = vec![];
+                for it in &sel {
+                    if let Target::Volume(v) = &it.target {
+                        if v.removable {
+                            let v = v.clone();
+                            self.handle(cx, win, Act::Eject(v));
+                        }
+                    } else if it.movable() {
+                        paths.push(it.path().unwrap().to_path_buf());
+                    }
+                }
+                if !paths.is_empty() {
+                    self.trash_paths(cx, paths);
+                }
+            }
+            "s.put_away" => {
+                for it in sel {
+                    if let Some(p) = it.path() {
+                        if p.starts_with(fsops::trash_files()) {
+                            if let Err(e) = fsops::put_away(&it.key) {
+                                cx.alert(None, "err", "stop", &format!("“{}” could not be put away.", it.name), &e.to_string(), &["OK"]);
+                            }
+                        } else if let Target::Volume(v) = &it.target {
+                            let v = v.clone();
+                            self.handle(cx, win, Act::Eject(v));
+                        }
+                    }
+                }
+                self.refresh_all();
+            }
+            "s.find" => self.open_find(cx),
+            "s.empty_trash" => {
+                let n = fsops::trash_count();
+                cx.alert(None, "empty_trash", "caution", &format!("The Trash contains {n} item{}. Are you sure you want to permanently remove these items?", if n == 1 { "" } else { "s" }), "You cannot undo this action.", &["OK", "Cancel"]);
+            }
+            "s.eject" => {
+                for it in sel {
+                    if let Target::Volume(v) = &it.target {
+                        if v.removable {
+                            let v = v.clone();
+                            self.handle(cx, win, Act::Eject(v));
+                        }
+                    }
+                }
+            }
+            "s.parent" => {
+                if let Some(i) = fi {
+                    if let Loc::Dir(p) = &self.folders[i].loc {
+                        if let Some(par) = p.parent() {
+                            let par = par.to_path_buf();
+                            self.open_loc(cx, Loc::Dir(par));
+                        }
+                    }
+                }
+            }
+            "s.home" => self.open_loc(cx, Loc::Dir(platinum::theme::home())),
+            "s.apps" => self.open_loc(cx, Loc::Apps),
+            "s.disk" => self.open_loc(cx, Loc::Dir(PathBuf::from("/"))),
+            "s.desktop_folder" => self.open_loc(cx, Loc::Dir(desktop_dir())),
+            "s.trash_window" => self.open_loc(cx, Loc::Trash),
+            "s.terminal_here" => {
+                let mut t = xdg::terminal_command();
+                if t.last().map(|s| s == "-e" || s == "--").unwrap_or(false) {
+                    t.pop();
+                }
+                let dir = cur_dir.unwrap_or_else(platinum::theme::home);
+                let _ = xdg::spawn(&t, dir.to_str());
+            }
+            "s.view_icons" | "s.view_list" => {
+                if let Some(i) = self.folder_idx(win) {
+                    self.folders[i].view = if id == "s.view_icons" { View::Icons } else { View::List };
+                    self.folders[i].scroll = (0, 0);
+                    self.save_state(cx);
+                }
+            }
+            "s.sort_name" | "s.sort_date" | "s.sort_size" | "s.sort_kind" => {
+                if let Some(i) = fi {
+                    let f = &mut self.folders[i];
+                    f.sort = match id {
+                        "s.sort_date" => Sort::Date,
+                        "s.sort_size" => Sort::Size,
+                        "s.sort_kind" => Sort::Kind,
+                        _ => Sort::Name,
+                    };
+                    f.sort_items();
+                    if f.view == View::Icons {
+                        f.pos.clear();
+                    }
+                    self.save_state(cx);
+                }
+            }
+            "s.clean_up" => {
+                if let Some(i) = fi {
+                    let f = &mut self.folders[i];
+                    f.clean_up();
+                    self.save_state(cx);
+                }
+            }
+            "s.hidden" => {
+                self.show_hidden = !self.show_hidden;
+                let mut s = platinum::Settings::load();
+                s.set_bool("show-hidden", self.show_hidden);
+                let _ = s.save();
+                self.refresh_all();
+            }
+            "s.refresh" => {
+                self.apps.clear();
+                let _ = self.apps();
+                self.refresh_all();
+            }
+            "s.copy_paths" | "edit.copy" => {
+                let paths: Vec<PathBuf> = sel.iter().filter_map(|i| i.path().map(|p| p.to_path_buf())).collect();
+                if !paths.is_empty() {
+                    let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                    cx.set_clipboard(&text);
+                    self.clip_files = paths;
+                }
+            }
+            "edit.paste" => {
+                if let Some(d) = cur_dir {
+                    let files = self.clip_files.clone();
+                    if !files.is_empty() {
+                        self.start_transfer(cx, files, d, true);
+                    }
+                }
+            }
+            "edit.select_all" => {
+                if let Some(i) = self.folder_idx(win) {
+                    let f = &mut self.folders[i];
+                    f.sel = f.items.iter().map(|i| i.key.clone()).collect();
+                }
+            }
+            "s.about" => catalog::launch("about"),
+            "s.help" => cx.alert(Some(win), "help", "note", "Seeker Help", "Double-click a disk or folder to open it in its own window. Drag icons to move them; hold Alt (Option) while dropping to copy. Drag items to the Trash to delete them, and choose Empty Trash from the Special menu to remove them for good. Choose as List from the View menu to see details and expand folders with the triangles.", &["OK"]),
+            id if id.starts_with("power.") => {
+                let tag = &id[6..];
+                match tag {
+                    "sleep" => {
+                        if let Err(e) = catalog::sleep() {
+                            cx.alert(None, "err", "stop", "The computer could not go to sleep.", &e, &["OK"]);
+                        }
+                    }
+                    "restart" => cx.alert(None, "restart", "caution", "Are you sure you want to restart your computer now?", "", &["Restart", "Cancel"]),
+                    "shutdown" => cx.alert(None, "shutdown", "caution", "Are you sure you want to shut down your computer now?", "", &["Shut Down", "Cancel", "Sleep", "Restart"]),
+                    "logout" => cx.alert(None, "logout", "caution", "Are you sure you want to log out?", "Your applications will be closed.", &["Log Out", "Cancel"]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        cx.redraw_all();
+    }
+
+    fn context_items(&self, f: &Folder, on_item: bool) -> Vec<MenuItem> {
+        if on_item {
+            let sel: Vec<&Item> = f.items.iter().filter(|i| f.sel.contains(&i.key)).collect();
+            let movable = sel.iter().any(|i| i.movable());
+            let in_trash = sel.iter().any(|i| i.path().map(|p| p.starts_with(fsops::trash_files())).unwrap_or(false));
+            let vol = sel.iter().any(|i| matches!(&i.target, Target::Volume(v) if v.removable));
+            let mut v = vec![MenuItem::new("s.open", "Open"), MenuItem::new("s.info", "Get Info"), MenuItem::sep()];
+            if in_trash {
+                v.push(MenuItem::new("s.put_away", "Put Away"));
+            } else {
+                v.push(MenuItem::new("s.trash", "Move to Trash").enabled(movable));
+            }
+            v.push(MenuItem::new("s.duplicate", "Duplicate").enabled(movable && !in_trash));
+            v.push(MenuItem::new("s.alias", "Make Alias").enabled(movable && !in_trash));
+            v.push(MenuItem::new("s.copy_paths", "Copy"));
+            if vol {
+                v.push(MenuItem::sep());
+                v.push(MenuItem::new("s.eject", "Eject"));
+            }
+            if sel.iter().any(|i| matches!(i.target, Target::Loc(Loc::Trash))) {
+                v.push(MenuItem::sep());
+                v.push(MenuItem::new("s.empty_trash", "Empty Trash…").enabled(self.trash_full));
+            }
+            v
+        } else {
+            let mut v = vec![
+                MenuItem::new("s.new_folder", "New Folder").enabled(f.loc.dir().is_some() && f.loc != Loc::Trash),
+                MenuItem::new("edit.paste", "Paste").enabled(!self.clip_files.is_empty() && f.loc.dir().is_some()),
+                MenuItem::sep(),
+                MenuItem::new("s.clean_up", "Clean Up"),
+                MenuItem::new("", "Arrange").sub(vec![
+                    MenuItem::new("s.sort_name", "by Name").checked(f.sort == Sort::Name),
+                    MenuItem::new("s.sort_date", "by Date Modified").checked(f.sort == Sort::Date),
+                    MenuItem::new("s.sort_size", "by Size").checked(f.sort == Sort::Size),
+                    MenuItem::new("s.sort_kind", "by Kind").checked(f.sort == Sort::Kind),
+                ]),
+                MenuItem::sep(),
+                MenuItem::new("s.terminal_here", "Open Terminal Here").enabled(f.loc.dir().is_some()),
+            ];
+            if f.desktop {
+                v.push(MenuItem::sep());
+                v.push(MenuItem::new("s.change_desktop", "Change Desktop Background…"));
+            } else {
+                v.insert(3, MenuItem::new("", "View").sub(vec![MenuItem::new("s.view_icons", "as Icons").checked(f.view == View::Icons), MenuItem::new("s.view_list", "as List").checked(f.view == View::List)]));
+            }
+            v
+        }
+    }
+
+    fn close(&mut self, cx: &mut Cx, win: WinId) {
+        if let Some(i) = self.folder_idx(win) {
+            if self.folders[i].desktop {
+                return;
+            }
+            self.save_state(cx);
+            self.folders.remove(i);
+            self.save_state(cx);
+        }
+        self.infos.retain(|i| i.id != win);
+        if let Some(f) = self.finds.iter().find(|f| f.id == win) {
+            f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.finds.retain(|f| f.id != win);
+        cx.close(win);
+    }
+
+    fn check_changes(&mut self, cx: &mut Cx) {
+        let sig = mounts_sig();
+        let tf = fsops::trash_count() > 0;
+        let mut desk_dirty = false;
+        if sig != self.mounts_sig || tf != self.trash_full {
+            if sig.matches('|').count() > self.mounts_sig.matches('|').count() {
+                snd(Snd::DiskInsert);
+            }
+            self.mounts_sig = sig;
+            self.trash_full = tf;
+            desk_dirty = true;
+        }
+        let apps = self.apps.clone();
+        for f in self.folders.iter_mut() {
+            let stamp = f.loc.dir().and_then(|d| std::fs::metadata(d).ok()).and_then(|m| m.modified().ok());
+            let dirty = stamp != f.stamp || (f.desktop && desk_dirty) || (f.loc == Loc::Trash && desk_dirty);
+            let child_dirty = f.expanded.iter().any(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).map(|_| false).unwrap_or(true));
+            if dirty || child_dirty {
+                if f.rename.is_none() {
+                    f.reload(&apps, self.show_hidden);
+                    cx.redraw(f.id);
+                }
+            }
+        }
+    }
+
+    fn desktop_bg(&mut self, cx: &Cx, w: i32, h: i32) {
+        let s = &cx.settings;
+        let key = format!("{}|{}|{}", s.pattern_id(), s.wallpaper().map(|p| p.display().to_string()).unwrap_or_default(), s.wallpaper_mode());
+        let stale = match &self.bg {
+            Some((k, bw, bh, _)) => *k != key || *bw != w || *bh != h,
+            None => true,
+        };
+        if stale {
+            let mut c = Canvas::new(w, h);
+            let pat = platinum::theme::pattern(s.pattern_id());
+            c.tile(&pat, Rect::new(0, 0, w, h), 0, 0);
+            if let Some(img) = s.wallpaper().and_then(|p| xdg::load_image(&p, w.min(h))) {
+                match s.wallpaper_mode() {
+                    "tile" => c.tile(&img, Rect::new(0, 0, w, h), 0, 0),
+                    "center" => c.image(&img, (w - img.w) / 2, (h - img.h) / 2),
+                    "stretch" => c.image_scaled(&img, Rect::new(0, 0, w, h)),
+                    "fit" => {
+                        let k = (w as f32 / img.w as f32).min(h as f32 / img.h as f32);
+                        let (iw, ih) = ((img.w as f32 * k) as i32, (img.h as f32 * k) as i32);
+                        c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
+                    }
+                    _ => {
+                        let k = (w as f32 / img.w as f32).max(h as f32 / img.h as f32);
+                        let (iw, ih) = ((img.w as f32 * k).ceil() as i32, (img.h as f32 * k).ceil() as i32);
+                        c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
+                    }
+                }
+            }
+            self.bg = Some((key, w, h, Image { w, h, px: c.px }));
+        }
+    }
+}
+
+// ---- a folder window (or the desktop) --------------------------------------------
+
+impl Folder {
+    fn reload(&mut self, apps: &[DesktopEntry], show_hidden: bool) {
+        self.items = load_loc(&self.loc, show_hidden, apps);
+        self.sort_items();
+        self.stamp = self.loc.dir().and_then(|d| std::fs::metadata(d).ok()).and_then(|m| m.modified().ok());
+        self.free = self.loc.dir().and_then(|d| fsops::disk_space(&d));
+        let keys: HashSet<String> = self.items.iter().map(|i| i.key.clone()).collect();
+        self.sel.retain(|k| keys.contains(k) || k.contains('/'));
+        self.children.clear();
+        let exp: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        for p in exp {
+            if p.is_dir() {
+                let mut v = read_dir_items(&p, show_hidden, apps);
+                sort_vec(&mut v, self.sort);
+                self.children.insert(p, v);
+            } else {
+                self.expanded.remove(&p);
+            }
+        }
+    }
+
+    fn sort_items(&mut self) {
+        if self.desktop {
+            return;
+        }
+        sort_vec(&mut self.items, self.sort);
+    }
+
+    /// Items plus expanded children (list view).
+    fn all_items(&self) -> Vec<Item> {
+        let mut v = self.items.clone();
+        for c in self.children.values() {
+            for it in c {
+                let mut it = it.clone();
+                it.key = it.path().map(|p| p.display().to_string()).unwrap_or(it.key);
+                v.push(it);
+            }
+        }
+        v
+    }
+
+    fn content_rect(&self, w: i32, h: i32) -> Rect {
+        if self.desktop {
+            return Rect::new(0, 0, w, h);
+        }
+        let top = HEADER_H + if self.view == View::List { COLHDR_H } else { 0 };
+        Rect::new(0, top, w - 15, h - top - 15)
+    }
+
+    /// Grid slots: desktop fills columns from the right, windows rows.
+    fn slot(&self, n: i32, cw: i32, ch: i32) -> (i32, i32) {
+        if self.desktop {
+            let rows = ((ch - 30 - 70) / CELL_H).max(1);
+            let col = n / rows;
+            let row = n % rows;
+            (cw - CELL_W - 6 - col * CELL_W, 26 + row * CELL_H)
+        } else {
+            let cols = ((cw - 8) / CELL_W).max(1);
+            (6 + (n % cols) * CELL_W, 6 + (n / cols) * CELL_H)
+        }
+    }
+
+    fn layout(&mut self, cw: i32, ch: i32) {
+        // Assign positions to items without one, in the first free slots.
+        let mut used: Vec<(i32, i32)> = self.items.iter().filter_map(|i| self.pos.get(&i.key).copied()).collect();
+        let mut n = 0;
+        let keys: Vec<String> = self.items.iter().map(|i| i.key.clone()).collect();
+        for k in keys {
+            if self.pos.contains_key(&k) {
+                continue;
+            }
+            if self.desktop && k == "::trash" {
+                let p = (cw - CELL_W - 6, ch - CELL_H - 4);
+                self.pos.insert(k, p);
+                continue;
+            }
+            loop {
+                let s = self.slot(n, cw, ch);
+                n += 1;
+                if !used.iter().any(|u| (u.0 - s.0).abs() < CELL_W - 10 && (u.1 - s.1).abs() < CELL_H - 10) {
+                    used.push(s);
+                    self.pos.insert(k.clone(), s);
+                    break;
+                }
+                if n > 5000 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn layout_pos(&self, k: &str) -> Option<&(i32, i32)> {
+        self.pos.get(k)
+    }
+
+    fn fix_overlaps(&mut self, moved: &[String]) {
+        let _ = moved;
+    }
+
+    fn clean_up(&mut self) {
+        let (w, h) = self.size;
+        let cr = self.content_rect(w, h);
+        // Snap every icon to the nearest grid slot without collisions.
+        let mut taken: Vec<(i32, i32)> = vec![];
+        let mut keys: Vec<(String, (i32, i32))> = self.items.iter().filter_map(|i| self.pos.get(&i.key).map(|p| (i.key.clone(), *p))).collect();
+        keys.sort_by_key(|(_, p)| (p.1, p.0));
+        for (k, p) in keys {
+            let mut best = None;
+            for n in 0..2000 {
+                let s = self.slot(n, cr.w, cr.h);
+                if taken.contains(&s) {
+                    continue;
+                }
+                let d = (s.0 - p.0).abs() + (s.1 - p.1).abs();
+                if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, s));
+                }
+                if d < 20 {
+                    break;
+                }
+            }
+            if let Some((_, s)) = best {
+                taken.push(s);
+                self.pos.insert(k, s);
+            }
+        }
+    }
+
+    /// Icon and label rectangles of an item at cell position (x, y).
+    fn icon_rects(it: &Item, x: i32, y: i32, wide: bool) -> (Rect, Rect) {
+        let f = font::views();
+        let label = if wide { it.name.clone() } else { f.truncate_middle(&it.name, CELL_W - 6) };
+        let lw = f.width(&label) + 4;
+        let cx = x + CELL_W / 2;
+        (Rect::new(cx - 16, y + 3, 32, 32), Rect::new(cx - lw / 2, y + 37, lw, 13))
+    }
+
+    fn item_at(&self, x: i32, y: i32) -> Option<Item> {
+        let (sx, sy) = self.scroll;
+        if self.view == View::List && !self.desktop {
+            let (w, h) = self.size;
+            let cr = self.content_rect(w, h);
+            if !cr.contains(x, y) {
+                return None;
+            }
+            let rows = self.list_rows();
+            let i = (y - cr.y + sy) / ROW_H;
+            return rows.get(i as usize).map(|r| r.1.clone());
+        }
+        let (px, py) = (x + sx, y + sy - if self.desktop { 0 } else { HEADER_H });
+        for it in self.items.iter().rev() {
+            if let Some(&(ix, iy)) = self.pos.get(&it.key) {
+                let (ir, lr) = Folder::icon_rects(it, ix, iy, self.sel.contains(&it.key));
+                if ir.contains(px, py) || lr.contains(px, py) {
+                    return Some(it.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn list_rows(&self) -> Vec<(i32, Item)> {
+        let mut out = vec![];
+        fn add(f: &Folder, items: &[Item], depth: i32, out: &mut Vec<(i32, Item)>) {
+            for it in items {
+                let mut it2 = it.clone();
+                if depth > 0 {
+                    it2.key = it.path().map(|p| p.display().to_string()).unwrap_or(it.key.clone());
+                }
+                out.push((depth, it2));
+                if let Some(p) = it.path() {
+                    if it.is_dir && f.expanded.contains(p) {
+                        if let Some(ch) = f.children.get(p) {
+                            add(f, ch, depth + 1, out);
+                        }
+                    }
+                }
+            }
+        }
+        add(self, &self.items, 0, &mut out);
+        out
+    }
+
+    fn header_text(&self) -> String {
+        let n = self.items.len();
+        let mut s = format!("{n} item{}", if n == 1 { "" } else { "s" });
+        if let Some((free, _)) = self.free {
+            s.push_str(&format!(", {} available", xdg::format_size(free)));
+        }
+        s
+    }
+
+    /// Draw the window and handle its input. Returns actions for Seeker.
+    fn ui(&mut self, ui: &mut Ui, bg: Option<&Image>) -> Vec<Act> {
+        let mut acts = vec![];
+        let (w, h) = (ui.w, ui.h);
+        self.size = (w, h);
+        let cr = self.content_rect(w, h);
+        let active = ui.window_focused();
+        if self.view == View::Icons || self.desktop {
+            self.layout(cr.w, cr.h);
+        }
+        // Background.
+        if let Some(bg) = bg {
+            ui.c.image(bg, 0, 0);
+        } else {
+            ui.fill(cr, WHITE);
+        }
+        if !self.desktop {
+            ui.placard(Rect::new(0, 0, w, HEADER_H), &self.header_text());
+        }
+        // Scroll extents.
+        let (content_w, content_h) = if self.view == View::List && !self.desktop {
+            (cr.w, self.list_rows().len() as i32 * ROW_H)
+        } else {
+            let mut mw = 0;
+            let mut mh = 0;
+            for it in &self.items {
+                if let Some(&(x, y)) = self.pos.get(&it.key) {
+                    mw = mw.max(x + CELL_W);
+                    mh = mh.max(y + CELL_H);
+                }
+            }
+            (mw, mh)
+        };
+        let max_x = (content_w - cr.w).max(0);
+        let max_y = (content_h - cr.h).max(0);
+        if !self.desktop {
+            let sc = ui.take_scroll(cr);
+            self.scroll.1 = (self.scroll.1 + sc * 3 * ROW_H).clamp(0, max_y);
+            self.scroll.0 = self.scroll.0.clamp(0, max_x);
+        } else {
+            self.scroll = (0, 0);
+        }
+
+        // Keyboard.
+        if ui.window_focused() && self.rename.is_none() {
+            for k in ui.keys() {
+                if k.mods.cmd() {
+                    match k.key {
+                        Key::Down | Key::Char('o') => acts.extend(self.selected().into_iter().map(Act::Open)),
+                        Key::Up => acts.push(Act::Menu("s.parent".into())),
+                        Key::Backspace | Key::Delete => acts.push(Act::Menu("s.trash".into())),
+                        _ => {}
+                    }
+                    continue;
+                }
+                match k.key {
+                    Key::Enter => {
+                        if let Some(it) = self.single_selected().filter(|i| i.movable()) {
+                            let mut b = TextBuf::new(&it.name);
+                            b.select_all();
+                            self.rename = Some((it.key.clone(), b));
+                        }
+                    }
+                    Key::Left | Key::Right | Key::Up | Key::Down | Key::Tab => self.move_selection(k.key, k.mods.shift),
+                    Key::Delete => acts.push(Act::Menu("s.trash".into())),
+                    Key::Char(c) if !k.mods.alt => {
+                        let now = Instant::now();
+                        if now.duration_since(self.type_buf.1).as_millis() > 1000 {
+                            self.type_buf.0.clear();
+                        }
+                        self.type_buf.0.push(c.to_ascii_lowercase());
+                        self.type_buf.1 = now;
+                        let mut names: Vec<&Item> = self.items.iter().collect();
+                        names.sort_by_key(|i| i.name.to_lowercase());
+                        if let Some(it) = names.iter().find(|i| i.name.to_lowercase() >= self.type_buf.0) {
+                            self.sel = [it.key.clone()].into_iter().collect();
+                            self.reveal(&it.key.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Mouse.
+        let (mx, my) = ui.mouse();
+        if ui.input().right_pressed && cr.contains(mx, my) {
+            let hit = self.item_at(mx, my);
+            if let Some(it) = &hit {
+                if !self.sel.contains(&it.key) {
+                    self.sel = [it.key.clone()].into_iter().collect();
+                }
+            } else {
+                self.sel.clear();
+            }
+            acts.push(Act::Menu(format!("::context:{}", hit.is_some() as u8)));
+        }
+        if ui.pressed() && cr.contains(mx, my) {
+            // Commit a rename in progress.
+            if let Some((k, b)) = self.rename.take() {
+                if let Some(it) = self.items.iter().find(|i| i.key == k) {
+                    if let Some(p) = it.path() {
+                        acts.push(Act::Rename(p.to_path_buf(), b.text.clone()));
+                    }
+                }
+            }
+            self.rename_at = None;
+            // Disclosure triangles in list view.
+            let mut handled = false;
+            if self.view == View::List && !self.desktop {
+                let rows = self.list_rows();
+                let ri = (my - cr.y + self.scroll.1) / ROW_H;
+                if let Some((depth, it)) = rows.get(ri as usize) {
+                    let tx = 6 + depth * 16;
+                    if it.is_dir && mx >= tx - 2 && mx < tx + 14 {
+                        if let Some(p) = it.path() {
+                            let p = p.to_path_buf();
+                            snd(Snd::DisclosurePress);
+                            snd(Snd::DisclosureRelease);
+                            if self.expanded.contains(&p) {
+                                self.expanded.remove(&p);
+                                self.children.remove(&p);
+                            } else {
+                                let mut v = read_dir_items(&p, false, &[]);
+                                sort_vec(&mut v, self.sort);
+                                self.children.insert(p.clone(), v);
+                                self.expanded.insert(p);
+                            }
+                        }
+                        handled = true;
+                        ui.changed();
+                    }
+                }
+            }
+            if !handled {
+                let hit = self.item_at(mx, my);
+                let m = ui.mods();
+                match &hit {
+                    Some(it) => {
+                        let was = self.sel.contains(&it.key);
+                        if m.shift || m.ctrl {
+                            if was {
+                                self.sel.remove(&it.key);
+                            } else {
+                                self.sel.insert(it.key.clone());
+                            }
+                        } else if !was {
+                            self.sel = [it.key.clone()].into_iter().collect();
+                        }
+                        let on_label = self.label_hit(it, mx, my);
+                        self.press = Some(Press { key: Some(it.key.clone()), x: mx, y: my, was_selected: was, on_label });
+                        if ui.clicks() >= 2 {
+                            acts.extend(self.selected().into_iter().map(Act::Open));
+                            self.press = None;
+                        }
+                    }
+                    None => {
+                        if !m.shift {
+                            self.sel.clear();
+                        }
+                        self.press = Some(Press { key: None, x: mx, y: my, was_selected: false, on_label: false });
+                        self.marquee = Some((mx, my, mx, my));
+                    }
+                }
+                ui.changed();
+            }
+        }
+        if ui.mouse_down() {
+            if let Some(p) = &self.press {
+                if let Some(k) = &p.key {
+                    if (mx - p.x).abs() > 3 || (my - p.y).abs() > 3 {
+                        // Start dragging the selection.
+                        let keys: Vec<String> = self.sel.iter().cloned().collect();
+                        if !keys.contains(k) {
+                            self.sel = [k.clone()].into_iter().collect();
+                        }
+                        let keys: Vec<String> = self.sel.iter().cloned().collect();
+                        let (img, hx, hy) = self.drag_image(&keys, p.x, p.y);
+                        let press = (p.x, p.y);
+                        self.press = None;
+                        ui.cancel_press();
+                        let res = ui.cx.drag_image(&img, hx, hy);
+                        acts.push(Act::Dropped { from: ui.win, keys, res, press });
+                    }
+                } else if let Some(m) = self.marquee.as_mut() {
+                    m.2 = mx;
+                    m.3 = my;
+                    let r = Rect::new(m.0.min(m.2), m.1.min(m.3), (m.2 - m.0).abs(), (m.3 - m.1).abs());
+                    self.select_in(r);
+                }
+            }
+        }
+        if ui.released() {
+            if let Some(p) = self.press.take() {
+                if let (Some(k), true, true) = (&p.key, p.was_selected, p.on_label) {
+                    if ui.clicks() == 1 && self.sel.len() == 1 && (mx - p.x).abs() <= 3 && (my - p.y).abs() <= 3 {
+                        self.rename_at = Some((k.clone(), Instant::now()));
+                        ui.cx.set_timer(600);
+                    }
+                }
+            }
+            self.marquee = None;
+        }
+        if let Some((k, t)) = &self.rename_at {
+            if t.elapsed().as_millis() >= 550 {
+                if let Some(it) = self.items.iter().find(|i| &i.key == k && i.movable()) {
+                    let mut b = TextBuf::new(&it.name);
+                    b.select_all();
+                    self.rename = Some((it.key.clone(), b));
+                }
+                self.rename_at = None;
+            }
+        }
+
+        // Draw the items.
+        ui.c.push_clip(cr);
+        if self.view == View::List && !self.desktop {
+            self.draw_list(ui, cr, active);
+        } else {
+            self.draw_icons(ui, cr, active);
+        }
+        if let Some(m) = self.marquee {
+            let r = Rect::new(m.0.min(m.2), m.1.min(m.3), (m.2 - m.0).abs() + 1, (m.3 - m.1).abs() + 1);
+            ui.c.dotted_outline(r, BLACK);
+        }
+        ui.c.pop();
+        // Rename field.
+        if let Some((k, mut b)) = self.rename.take() {
+            let r = self.label_rect(&k, cr);
+            if let Some(r) = r {
+                let f = font::views();
+                let fw = (f.width(&b.text) + 12).clamp(60, 220);
+                let fr = Rect::new(r.x + r.w / 2 - fw / 2, r.y - 2, fw, 17);
+                ui.c.fill(fr, WHITE);
+                ui.c.outline(fr, BLACK);
+                // A small field in the views font.
+                let resp = ui.text_field(Rect::new(fr.x, fr.y - 3, fr.w, 22), &mut b);
+                let esc = ui.key(Key::Escape);
+                if resp.enter || ui.key(Key::Enter) {
+                    if let Some(it) = self.items.iter().find(|i| i.key == k) {
+                        if let Some(p) = it.path() {
+                            acts.push(Act::Rename(p.to_path_buf(), b.text.clone()));
+                        }
+                    }
+                    ui.clear_focus();
+                } else if !esc {
+                    self.rename = Some((k, b));
+                } else {
+                    ui.clear_focus();
+                }
+            }
+        }
+
+        // Column headers and scroll bars.
+        if !self.desktop {
+            if self.view == View::List {
+                self.draw_columns(ui, w);
+            }
+            let mut sy = self.scroll.1;
+            if ui.scrollbar(Rect::new(w - 16, HEADER_H - 1, 16, h - HEADER_H - 14), true, &mut sy, max_y, cr.h, ROW_H) {
+                self.scroll.1 = sy;
+            }
+            let mut sx = self.scroll.0;
+            if ui.scrollbar(Rect::new(-1, h - 16, w - 14, 16), false, &mut sx, max_x, cr.w, 16) {
+                self.scroll.0 = sx;
+            }
+        }
+        acts
+    }
+
+    fn selected(&self) -> Vec<Item> {
+        self.all_items().into_iter().filter(|i| self.sel.contains(&i.key)).collect()
+    }
+    fn single_selected(&self) -> Option<Item> {
+        if self.sel.len() == 1 {
+            self.selected().into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    fn label_hit(&self, it: &Item, x: i32, y: i32) -> bool {
+        if self.view == View::List && !self.desktop {
+            return x > 40;
+        }
+        let (sx, sy) = self.scroll;
+        let top = if self.desktop { 0 } else { HEADER_H };
+        if let Some(&(ix, iy)) = self.pos.get(&it.key) {
+            let (_, lr) = Folder::icon_rects(it, ix, iy, true);
+            return lr.contains(x + sx, y + sy - top);
+        }
+        false
+    }
+
+    fn label_rect(&self, key: &str, cr: Rect) -> Option<Rect> {
+        let (sx, sy) = self.scroll;
+        if self.view == View::List && !self.desktop {
+            let rows = self.list_rows();
+            let i = rows.iter().position(|r| r.1.key == key)? as i32;
+            let (depth, _) = rows[i as usize];
+            return Some(Rect::new(cr.x + 26 + depth * 16 + 60, cr.y + i * ROW_H - sy + 3, 120, 13));
+        }
+        let it = self.items.iter().find(|i| i.key == key)?;
+        let &(ix, iy) = self.pos.get(key)?;
+        let (_, lr) = Folder::icon_rects(it, ix, iy, true);
+        Some(lr.offset(cr.x - sx, cr.y - sy))
+    }
+
+    fn reveal(&mut self, key: &str) {
+        let (w, h) = self.size;
+        let cr = self.content_rect(w, h);
+        if self.view == View::List {
+            if let Some(i) = self.list_rows().iter().position(|r| r.1.key == key) {
+                let y = i as i32 * ROW_H;
+                if y < self.scroll.1 {
+                    self.scroll.1 = y;
+                } else if y + ROW_H > self.scroll.1 + cr.h {
+                    self.scroll.1 = y + ROW_H - cr.h;
+                }
+            }
+        } else if let Some(&(_, y)) = self.pos.get(key) {
+            if y < self.scroll.1 {
+                self.scroll.1 = y;
+            } else if y + CELL_H > self.scroll.1 + cr.h {
+                self.scroll.1 = y + CELL_H - cr.h;
+            }
+        }
+    }
+
+    fn move_selection(&mut self, k: Key, _extend: bool) {
+        let order: Vec<String> = if self.view == View::List {
+            self.list_rows().into_iter().map(|r| r.1.key).collect()
+        } else {
+            let mut v: Vec<(i32, i32, String)> = self.items.iter().filter_map(|i| self.pos.get(&i.key).map(|p| (p.1 / CELL_H, p.0, i.key.clone()))).collect();
+            v.sort();
+            v.into_iter().map(|x| x.2).collect()
+        };
+        if order.is_empty() {
+            return;
+        }
+        let cur = self.sel.iter().next().and_then(|k| order.iter().position(|o| o == k));
+        let next = if k == Key::Tab {
+            let mut by_name: Vec<&Item> = self.items.iter().collect();
+            by_name.sort_by_key(|i| i.name.to_lowercase());
+            let ci = self.sel.iter().next().and_then(|k| by_name.iter().position(|i| &i.key == k));
+            let ni = ci.map(|i| (i + 1) % by_name.len()).unwrap_or(0);
+            by_name[ni].key.clone()
+        } else if self.view == View::Icons && matches!(k, Key::Up | Key::Down) {
+            let Some(c) = cur.and_then(|i| self.pos.get(&order[i]).copied()) else {
+                self.sel = [order[0].clone()].into_iter().collect();
+                return;
+            };
+            let dir = if k == Key::Down { 1 } else { -1 };
+            let best = self
+                .items
+                .iter()
+                .filter_map(|i| self.pos.get(&i.key).map(|p| (i.key.clone(), *p)))
+                .filter(|(_, p)| (p.1 - c.1) * dir > CELL_H / 2)
+                .min_by_key(|(_, p)| (p.1 - c.1).abs() * 4 + (p.0 - c.0).abs());
+            match best {
+                Some(b) => b.0,
+                None => return,
+            }
+        } else {
+            let i = match (cur, k) {
+                (None, _) => 0,
+                (Some(i), Key::Left | Key::Up) => i.saturating_sub(1),
+                (Some(i), _) => (i + 1).min(order.len() - 1),
+            };
+            order[i].clone()
+        };
+        self.sel = [next.clone()].into_iter().collect();
+        self.reveal(&next);
+    }
+
+    fn select_in(&mut self, r: Rect) {
+        let (sx, sy) = self.scroll;
+        let top = if self.desktop { 0 } else { HEADER_H };
+        if self.view == View::List && !self.desktop {
+            let (w, h) = self.size;
+            let cr = self.content_rect(w, h);
+            let rows = self.list_rows();
+            self.sel.clear();
+            for (i, (_, it)) in rows.iter().enumerate() {
+                let rr = Rect::new(0, cr.y + i as i32 * ROW_H - sy, cr.w, ROW_H);
+                if rr.intersects(&r) {
+                    self.sel.insert(it.key.clone());
+                }
+            }
+            return;
+        }
+        let rr = r.offset(sx, sy - top);
+        self.sel.clear();
+        for it in &self.items {
+            if let Some(&(x, y)) = self.pos.get(&it.key) {
+                let (ir, lr) = Folder::icon_rects(it, x, y, false);
+                if ir.intersects(&rr) || lr.intersects(&rr) {
+                    self.sel.insert(it.key.clone());
+                }
+            }
+        }
+    }
+
+    fn drag_image(&self, keys: &[String], px: i32, py: i32) -> (Image, i32, i32) {
+        let (sx, sy) = self.scroll;
+        let top = if self.desktop { 0 } else { HEADER_H };
+        if self.view == View::Icons || self.desktop {
+            let mut bb: Option<Rect> = None;
+            let mut parts = vec![];
+            for it in &self.items {
+                if !keys.contains(&it.key) {
+                    continue;
+                }
+                if let Some(&(x, y)) = self.pos.get(&it.key) {
+                    let (ir, _) = Folder::icon_rects(it, x, y, false);
+                    let ir = ir.offset(-sx, top - sy);
+                    bb = Some(bb.map(|b| b.union(&ir)).unwrap_or(ir));
+                    parts.push((ir, it.icon32.darkened()));
+                }
+            }
+            if let Some(b) = bb {
+                let b = Rect::new(b.x, b.y, b.w.min(600), b.h.min(500));
+                let mut img = Image::new(b.w, b.h);
+                for (r, i) in parts {
+                    for y in 0..i.h {
+                        for x in 0..i.w {
+                            let (tx, ty) = (r.x - b.x + x, r.y - b.y + y);
+                            if tx >= 0 && ty >= 0 && tx < b.w && ty < b.h {
+                                // 50% dither, like Mac drag outlines.
+                                let p = i.px[(y * i.w + x) as usize];
+                                if p >> 24 > 100 && (x + y) % 2 == 0 || p >> 24 > 100 && (x == 0 || y == 0) {
+                                    img.px[(ty * b.w + tx) as usize] = p | 0xFF00_0000;
+                                } else if p >> 24 > 100 {
+                                    img.px[(ty * b.w + tx) as usize] = p | 0xFF00_0000;
+                                }
+                            }
+                        }
+                    }
+                }
+                return (img, px - b.x, py - b.y);
+            }
+        }
+        let it = self.items.iter().find(|i| keys.contains(&i.key)).cloned();
+        let img = it.map(|i| i.icon32.darkened()).unwrap_or_else(|| icons::icon_or_doc("document", 32));
+        (img, 16, 16)
+    }
+
+    fn draw_icons(&mut self, ui: &mut Ui, cr: Rect, active: bool) {
+        let (sx, sy) = self.scroll;
+        let f = font::views();
+        let renaming = self.rename.as_ref().map(|r| r.0.clone());
+        let ox = cr.x - sx;
+        let oy = cr.y - sy;
+        let open_locs: Vec<Loc> = vec![];
+        let _ = open_locs;
+        for it in &self.items {
+            let Some(&(x, y)) = self.pos.get(&it.key) else { continue };
+            let sel = self.sel.contains(&it.key);
+            let (ir, lr) = Folder::icon_rects(it, x, y, sel);
+            let ir = ir.offset(ox, oy);
+            if !ir.intersects(&cr.inset(-40)) {
+                continue;
+            }
+            let img = if sel && active || sel && self.desktop { it.icon32.darkened() } else { it.icon32.clone() };
+            ui.c.image(&img, ir.x, ir.y);
+            if it.alias {
+                // Alias arrow badge.
+                ui.c.fill(Rect::new(ir.x, ir.bottom() - 8, 8, 8), WHITE);
+                ui.c.outline(Rect::new(ir.x, ir.bottom() - 8, 8, 8), BLACK);
+                ui.c.line(ir.x + 2, ir.bottom() - 2, ir.x + 5, ir.bottom() - 5, BLACK);
+                ui.c.hline(ir.x + 3, ir.x + 5, ir.bottom() - 5, BLACK);
+                ui.c.vline(ir.x + 5, ir.bottom() - 5, ir.bottom() - 3, BLACK);
+            }
+            if renaming.as_deref() == Some(&it.key) {
+                continue;
+            }
+            let lr = lr.offset(ox, oy);
+            let label = if sel { it.name.clone() } else { f.truncate_middle(&it.name, CELL_W - 6) };
+            if sel {
+                ui.c.fill(lr, BLACK);
+                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, WHITE);
+            } else if self.desktop {
+                // Labels on the desktop sit on a white strip, as on Mac OS 9.
+                ui.c.fill(lr, WHITE);
+                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, BLACK);
+            } else {
+                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, if it.alias { gray(3) } else { BLACK });
+            }
+        }
+    }
+
+    fn columns(&self, w: i32) -> [(i32, i32, &'static str, Sort); 4] {
+        let size_w = 70;
+        let kind_w = 120;
+        let date_w = 140;
+        let name_w = (w - 15 - size_w - kind_w - date_w).max(140);
+        [(0, name_w, "Name", Sort::Name), (name_w, date_w, "Date Modified", Sort::Date), (name_w + date_w, size_w, "Size", Sort::Size), (name_w + date_w + size_w, kind_w, "Kind", Sort::Kind)]
+    }
+
+    fn draw_columns(&mut self, ui: &mut Ui, w: i32) {
+        let y = HEADER_H;
+        let f = font::views();
+        let cols = self.columns(w);
+        ui.c.hline(0, w - 1, y, gray(1));
+        for (x, cw, label, sort) in cols {
+            let r = Rect::new(x, y + 1, cw, COLHDR_H - 3);
+            let sorted = self.sort == sort;
+            ui.c.fill(r, if sorted { gray(8) } else { gray(0xD) });
+            ui.c.hline(r.x, r.right() - 1, r.y, if sorted { gray(5) } else { WHITE });
+            ui.c.vline(r.right() - 1, r.y, r.bottom() - 1, gray(0xA));
+            f.draw(ui.c, x + 6, y + 12, label, if sorted { WHITE } else { BLACK });
+            if ui.pressed_in(r) {
+                self.sort = sort;
+                sort_vec(&mut self.items, sort);
+                for c in self.children.values_mut() {
+                    sort_vec(c, sort);
+                }
+                ui.changed();
+            }
+        }
+        ui.c.hline(0, w - 1, y + COLHDR_H - 2, gray(7));
+        ui.c.hline(0, w - 1, y + COLHDR_H - 1, gray(2));
+    }
+
+    fn draw_list(&mut self, ui: &mut Ui, cr: Rect, active: bool) {
+        let f = font::views();
+        let rows = self.list_rows();
+        let cols = self.columns(cr.w + 15);
+        let sorted_col = cols.iter().find(|c| c.3 == self.sort).copied();
+        let ac = ui.accent();
+        let renaming = self.rename.as_ref().map(|r| r.0.clone());
+        let twenty_four = ui.cx.settings.clock_24h();
+        // Column backgrounds.
+        ui.c.fill(cr, gray(0xE));
+        if let Some((x, w, _, _)) = sorted_col {
+            ui.c.fill(Rect::new(cr.x + x - self.scroll.0, cr.y, w, cr.h), gray(0xD));
+        }
+        let first = (self.scroll.1 / ROW_H).max(0) as usize;
+        for (i, (depth, it)) in rows.iter().enumerate().skip(first) {
+            let y = cr.y + i as i32 * ROW_H - self.scroll.1;
+            if y > cr.bottom() {
+                break;
+            }
+            ui.c.hline(cr.x, cr.right() - 1, y + ROW_H - 1, WHITE);
+            let x0 = cr.x - self.scroll.0;
+            let ix = x0 + 22 + depth * 16;
+            if it.is_dir && matches!(it.target, Target::Path(_)) {
+                let open = it.path().map(|p| self.expanded.contains(p)).unwrap_or(false);
+                pw::disclosure(ui.c, x0 + 6 + depth * 16, y + 4, open, &ac);
+            }
+            let sel = self.sel.contains(&it.key);
+            let img = if sel && active { it.icon16.darkened() } else { it.icon16.clone() };
+            ui.c.image(&img, ix, y + 1);
+            let name_x = ix + 20;
+            if renaming.as_deref() != Some(&it.key) {
+                let nw = cols[0].1 - (name_x - x0) - 4;
+                let label = f.truncate_middle(&it.name, nw);
+                if sel {
+                    let lw = f.width(&label) + 4;
+                    ui.c.fill(Rect::new(name_x - 2, y + 3, lw, 13), BLACK);
+                    f.draw(ui.c, name_x, y + 13, &label, WHITE);
+                } else {
+                    f.draw(ui.c, name_x, y + 13, &label, BLACK);
+                }
+            }
+            let date = if it.mtime > 0 { xdg::format_short_date(it.mtime, twenty_four) } else { "—".into() };
+            f.draw(ui.c, x0 + cols[1].0 + 6, y + 13, &f.truncate(&date, cols[1].1 - 8), BLACK);
+            let size = if it.is_dir { "—".to_string() } else { xdg::format_size(it.size) };
+            let sw = f.width(&size);
+            f.draw(ui.c, x0 + cols[2].0 + cols[2].1 - sw - 8, y + 13, &size, BLACK);
+            f.draw(ui.c, x0 + cols[3].0 + 6, y + 13, &f.truncate(&it.kind, cols[3].1 - 8), BLACK);
+        }
+    }
+}
+
+fn sort_vec(v: &mut [Item], sort: Sort) {
+    match sort {
+        Sort::Name => v.sort_by_key(|a| a.name.to_lowercase()),
+        Sort::Date => v.sort_by(|a, b| b.mtime.cmp(&a.mtime)),
+        Sort::Size => v.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+        Sort::Kind => v.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+    }
+}
+
+// ---- App ---------------------------------------------------------------------------
+
+impl App for Seeker {
+    fn ui(&mut self, ui: &mut Ui) {
+        let win = ui.win;
+        if let Some(i) = self.folder_idx(win) {
+            let desktop = self.folders[i].desktop;
+            if desktop {
+                let (w, h) = (ui.w, ui.h);
+                self.desktop_bg(ui.cx, w, h);
+            }
+            let bg = if desktop { self.bg.take() } else { None };
+            let acts = self.folders[i].ui(ui, bg.as_ref().map(|b| &b.3));
+            if bg.is_some() {
+                self.bg = bg;
+            }
+            for a in acts {
+                if let Act::Menu(m) = &a {
+                    if let Some(on) = m.strip_prefix("::context:") {
+                        let items = self.context_items(&self.folders[i], on == "1");
+                        let (rx, ry) = ui.root_mouse();
+                        if let Some(id) = ui.popup_menu_at(&items, rx, ry) {
+                            if id == "s.change_desktop" {
+                                catalog::launch("panel:appearance");
+                            } else {
+                                self.menu(ui.cx, win, &id);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                self.handle(ui.cx, win, a);
+            }
+            return;
+        }
+        if let Some(i) = self.infos.iter().position(|x| x.id == win) {
+            self.info_ui(ui, i);
+            return;
+        }
+        if let Some(i) = self.finds.iter().position(|x| x.id == win) {
+            self.find_ui(ui, i);
+            return;
+        }
+        if let Some(i) = self.jobs.iter().position(|x| x.id == win) {
+            let job = &self.jobs[i];
+            let g = job.p.lock().unwrap();
+            let w = ui.w;
+            ui.image(&icons::icon_or_doc("folder", 32), 16, 14);
+            ui.label(60, 26, &format!("{} “{}”…", g.verb, font::system().truncate(&g.current, 220)));
+            ui.small(60, 44, &format!("Items remaining to be {}: {}", if g.verb == "Moving" { "moved" } else { "copied" }, g.items_left));
+            let frac = if g.total > 0 { g.done as f32 / g.total as f32 } else { 0.0 };
+            ui.progress(60, 56, w - 160, frac);
+            drop(g);
+            if ui.cancel_button(Rect::new(w - 86, 72, 70, 20), "Stop") {
+                self.jobs[i].p.lock().unwrap().stop = true;
+            }
+        }
+    }
+
+    fn menus(&mut self, win: WinId) -> Vec<Menu> {
+        let sel = self.selected_items(win);
+        let has_sel = !sel.is_empty();
+        let movable = sel.iter().any(|i| i.movable());
+        let in_trash = sel.iter().any(|i| i.path().map(|p| p.starts_with(fsops::trash_files())).unwrap_or(false));
+        let f = self.folder_idx(win).map(|i| &self.folders[i]);
+        let can_new = f.map(|f| f.loc.dir().is_some() && f.loc != Loc::Trash).unwrap_or(false);
+        let is_list = f.map(|f| f.view == View::List).unwrap_or(false);
+        let sort = f.map(|f| f.sort).unwrap_or(Sort::Name);
+        let is_folder = f.map(|f| !f.desktop).unwrap_or(false);
+        vec![
+            Menu::new(
+                "File",
+                vec![
+                    MenuItem::new("s.new_window", "New Seeker Window"),
+                    MenuItem::new("s.new_folder", "New Folder").key("N").enabled(can_new),
+                    MenuItem::new("s.open", "Open").key("O").enabled(has_sel),
+                    MenuItem::new("s.close", "Close Window").key("W").enabled(is_folder || f.is_none()),
+                    MenuItem::new("s.close_all", "Close All Windows").key("alt+W"),
+                    MenuItem::sep(),
+                    MenuItem::new("s.info", "Get Info").key("I").enabled(has_sel),
+                    MenuItem::new("s.duplicate", "Duplicate").key("D").enabled(movable && !in_trash),
+                    MenuItem::new("s.alias", "Make Alias").key("M").enabled(movable && !in_trash),
+                    MenuItem::new("s.put_away", "Put Away").key("Y").enabled(in_trash || sel.iter().any(|i| matches!(&i.target, Target::Volume(v) if v.removable))),
+                    MenuItem::new("s.trash", "Move to Trash").key("Del").enabled(movable && !in_trash),
+                    MenuItem::sep(),
+                    MenuItem::new("s.find", "Find…").key("F"),
+                ],
+            ),
+            Menu::new(
+                "Edit",
+                vec![
+                    MenuItem::new("edit.undo", "Undo").key("Z").enabled(false),
+                    MenuItem::sep(),
+                    MenuItem::new("edit.cut", "Cut").key("X").enabled(false),
+                    MenuItem::new("edit.copy", "Copy").key("C").enabled(has_sel),
+                    MenuItem::new("edit.paste", "Paste").key("V").enabled(!self.clip_files.is_empty() && can_new),
+                    MenuItem::new("edit.select_all", "Select All").key("A"),
+                    MenuItem::sep(),
+                    MenuItem::new("s.hidden", "Show Hidden Files").checked(self.show_hidden),
+                ],
+            ),
+            Menu::new(
+                "View",
+                vec![
+                    MenuItem::new("s.view_icons", "as Icons").checked(!is_list).enabled(is_folder),
+                    MenuItem::new("s.view_list", "as List").checked(is_list).enabled(is_folder),
+                    MenuItem::sep(),
+                    MenuItem::new("s.clean_up", "Clean Up"),
+                    MenuItem::new("", "Arrange").sub(vec![
+                        MenuItem::new("s.sort_name", "by Name").checked(sort == Sort::Name),
+                        MenuItem::new("s.sort_date", "by Date Modified").checked(sort == Sort::Date),
+                        MenuItem::new("s.sort_size", "by Size").checked(sort == Sort::Size),
+                        MenuItem::new("s.sort_kind", "by Kind").checked(sort == Sort::Kind),
+                    ]),
+                    MenuItem::sep(),
+                    MenuItem::new("s.refresh", "Refresh").key("R"),
+                ],
+            ),
+            Menu::new(
+                "Go",
+                vec![
+                    MenuItem::new("s.parent", "Enclosing Folder").key("Up").enabled(is_folder),
+                    MenuItem::sep(),
+                    MenuItem::new("s.home", "Home").key("shift+H").icon(icons::icon("home-folder", 16)),
+                    MenuItem::new("s.desktop_folder", "Desktop Folder").key("shift+D"),
+                    MenuItem::new("s.apps", "Applications").key("shift+A"),
+                    MenuItem::new("s.disk", "Startup Disk").key("shift+C"),
+                    MenuItem::new("s.trash_window", "Trash"),
+                    MenuItem::sep(),
+                    MenuItem::new("s.terminal_here", "Open Terminal Here").key("shift+T").enabled(can_new || f.map(|f| f.desktop).unwrap_or(false)),
+                ],
+            ),
+            self.special_menu(),
+            Menu::new("Help", vec![MenuItem::new("s.about", "About This Computer"), MenuItem::new("s.help", "Seeker Help").key("?")]),
+        ]
+    }
+
+    fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
+        Seeker::menu(self, cx, win, id);
+    }
+
+    fn close(&mut self, cx: &mut Cx, win: WinId) {
+        Seeker::close(self, cx, win);
+    }
+
+    fn tick(&mut self, cx: &mut Cx) {
+        // Copy jobs.
+        let mut done = vec![];
+        for j in &self.jobs {
+            let g = j.p.lock().unwrap();
+            if g.finished {
+                done.push((j.id, g.error.clone()));
+            }
+            cx.redraw(j.id);
+        }
+        for (id, err) in done {
+            self.jobs.retain(|j| j.id != id);
+            cx.close(id);
+            if let Some(e) = err {
+                cx.alert(None, "err", "stop", &e, "", &["OK"]);
+            } else {
+                snd(Snd::CopyDone);
+            }
+            self.refresh_all();
+            cx.redraw_all();
+        }
+        // Info windows and finds update while their threads work.
+        for i in &self.infos {
+            cx.redraw(i.id);
+        }
+        for f in &self.finds {
+            cx.redraw(f.id);
+        }
+        if self.last_scan.elapsed().as_millis() > 1400 {
+            self.last_scan = Instant::now();
+            self.check_changes(cx);
+        }
+        for f in &self.folders {
+            if f.rename_at.is_some() {
+                cx.redraw(f.id);
+            }
+        }
+        cx.set_timer(if self.jobs.is_empty() { 700 } else { 100 });
+    }
+
+    fn alert_result(&mut self, cx: &mut Cx, tag: &str, button: usize) {
+        match (tag, button) {
+            ("empty_trash", 0) => {
+                if let Err(e) = fsops::empty_trash() {
+                    cx.alert(None, "err", "stop", "The Trash could not be emptied.", &e.to_string(), &["OK"]);
+                } else {
+                    snd(Snd::Trash);
+                }
+                self.trash_full = false;
+                self.refresh_all();
+                cx.redraw_all();
+            }
+            _ => crate::menubar::power_result(cx, tag, button),
+        }
+    }
+
+    fn x_event(&mut self, cx: &mut Cx, ev: &Event) -> bool {
+        match ev {
+            Event::PropertyNotify(e) if e.window == self.owner && e.atom == cx.x.atoms._NEOOS9_OPEN => {
+                let data = cx.x.get_prop_bytes(self.owner, cx.x.atoms._NEOOS9_OPEN, AtomEnum::ANY);
+                if let Some(d) = data {
+                    let _ = cx.x.conn.delete_property(self.owner, cx.x.atoms._NEOOS9_OPEN);
+                    for line in String::from_utf8_lossy(&d).lines().filter(|l| !l.is_empty()) {
+                        self.open_path(cx, Path::new(line));
+                    }
+                }
+                true
+            }
+            Event::ConfigureNotify(e) if e.window == cx.x.root => {
+                if let Some(d) = self.folders.iter().find(|f| f.desktop) {
+                    cx.resize(d.id, e.width as i32 / cx.scale, e.height as i32 / cx.scale);
+                    let id = d.id;
+                    if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+                        // Desktop icons re-flow to the new size.
+                        f.pos.retain(|k, _| k != "::trash");
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn settings_changed(&mut self, cx: &mut Cx) {
+        self.bg = None;
+        let hidden = cx.settings.bool_or("show-hidden", false);
+        if hidden != self.show_hidden {
+            self.show_hidden = hidden;
+        }
+        self.refresh_all();
+    }
+
+    fn resized(&mut self, _cx: &mut Cx, win: WinId, w: i32, h: i32) {
+        if let Some(i) = self.folder_idx(win) {
+            self.folders[i].size = (w, h);
+        }
+    }
+
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+impl Seeker {
+    fn info_ui(&mut self, ui: &mut Ui, i: usize) {
+        let w = ui.w;
+        let twenty_four = ui.cx.settings.clock_24h();
+        let info = &mut self.infos[i];
+        let it = info.item.clone();
+        ui.image(&it.icon32, 16, 12);
+        let editable = it.movable();
+        let resp = if editable { ui.text_field(Rect::new(58, 16, w - 74, 22), &mut info.name) } else {
+            ui.label_bold(58, 32, &it.name);
+            Default::default()
+        };
+        let mut rename = None;
+        if resp.enter && info.name.text != it.name {
+            if let Some(p) = it.path() {
+                rename = Some((p.to_path_buf(), info.name.text.clone()));
+            }
+        }
+        ui.separator(12, w - 12, 48);
+        let mut y = 70;
+        let row = |ui: &mut Ui, y: i32, k: &str, v: &str| {
+            let f = font::views();
+            let kw = f.width(k);
+            f.draw(ui.c, 96 - kw, y, k, BLACK);
+            let lines = f.wrap(v, w - 120);
+            for (n, l) in lines.iter().enumerate().take(3) {
+                f.draw(ui.c, 104, y + n as i32 * 13, l, BLACK);
+            }
+            lines.len().clamp(1, 3) as i32 * 13 + 5
+        };
+        y += row(ui, y, "Kind:", &it.kind);
+        let size = match *info.size.lock().unwrap() {
+            Some((b, n)) => {
+                if it.is_dir {
+                    format!("{} on disk ({} bytes), for {} item{}", xdg::format_size(b), b, n, if n == 1 { "" } else { "s" })
+                } else {
+                    format!("{} on disk ({} bytes)", xdg::format_size(b), b)
+                }
+            }
+            None if it.path().is_some() => "calculating…".into(),
+            None => "—".into(),
+        };
+        y += row(ui, y, "Size:", &size);
+        let wher = it.path().and_then(|p| p.parent()).map(|p| p.display().to_string()).unwrap_or_else(|| "—".into());
+        y += row(ui, y, "Where:", &wher);
+        if let Some(p) = it.path() {
+            if let Ok(md) = std::fs::symlink_metadata(p) {
+                y += row(ui, y, "Created:", &xdg::format_timestamp(md.ctime(), twenty_four));
+                y += row(ui, y, "Modified:", &xdg::format_timestamp(md.mtime(), twenty_four));
+                y += row(ui, y, "Permissions:", &fsops::mode_string(md.mode(), md.is_dir()));
+                if it.alias {
+                    if let Ok(t) = std::fs::read_link(p) {
+                        y += row(ui, y, "Original:", &t.display().to_string());
+                    }
+                }
+            }
+            if let Some(origin) = p.strip_prefix(fsops::trash_files()).ok().and_then(|_| fsops::trash_origin(&it.key)) {
+                y += row(ui, y, "Came from:", &origin.display().to_string());
+            }
+        }
+        if let Target::App(e) = &it.target {
+            y += row(ui, y, "Command:", &e.exec);
+            if !e.comment.is_empty() {
+                y += row(ui, y, "About:", &e.comment);
+            }
+        }
+        if let Target::Builtin(b) = &it.target {
+            if let Some(b) = catalog::find(b) {
+                y += row(ui, y, "About:", b.about);
+            }
+        }
+        let _ = y;
+        ui.separator(12, w - 12, ui.h - 40);
+        let mut locked = info.locked;
+        if editable && ui.checkbox(16, ui.h - 28, "Locked", &mut locked) {
+            if let Some(p) = it.path() {
+                if let Ok(md) = std::fs::metadata(p) {
+                    let mut perm = md.permissions();
+                    let m = perm.mode();
+                    perm.set_mode(if locked { m & !0o222 } else { m | 0o200 });
+                    if std::fs::set_permissions(p, perm).is_ok() {
+                        info.locked = locked;
+                    }
+                }
+            }
+        }
+        if let Some((p, n)) = rename {
+            let win = self.folders.iter().find(|f| f.loc.dir().as_deref() == p.parent()).map(|f| f.id).unwrap_or(ui.win);
+            let newp = p.parent().unwrap_or(Path::new("/")).join(&n);
+            self.handle(ui.cx, win, Act::Rename(p, n.clone()));
+            let info = &mut self.infos[i];
+            if newp.exists() {
+                info.item.target = Target::Path(newp);
+                info.item.name = n.clone();
+                info.item.key = n.clone();
+                ui.cx.set_title(info.id, &format!("{n} Info"));
+            }
+        }
+    }
+
+    fn find_ui(&mut self, ui: &mut Ui, i: usize) {
+        let (w, h) = (ui.w, ui.h);
+        let f = &mut self.finds[i];
+        ui.label(16, 26, "Find items whose name contains:");
+        let resp = ui.text_field(Rect::new(16, 36, w - 120, 22), &mut f.query);
+        let go = ui.default_button(Rect::new(w - 88, 37, 72, 20), "Find") || resp.enter;
+        if go && !f.query.text.trim().is_empty() {
+            f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let stop = Arc::new(AtomicBool::new(false));
+            f.stop = stop.clone();
+            let res = Arc::new(Mutex::new((vec![], false)));
+            f.results = res.clone();
+            f.list = neoui::ListState::default();
+            f.icons.clear();
+            f.shown = 0;
+            let q = f.query.text.trim().to_lowercase();
+            std::thread::spawn(move || {
+                let mut stack = vec![platinum::theme::home()];
+                let mut found = 0;
+                while let Some(d) = stack.pop() {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) || found > 2000 {
+                        break;
+                    }
+                    let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        let p = e.path();
+                        if name.to_lowercase().contains(&q) {
+                            res.lock().unwrap().0.push(p.clone());
+                            found += 1;
+                        }
+                        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            stack.push(p);
+                        }
+                    }
+                }
+                res.lock().unwrap().1 = true;
+            });
+            ui.cx.set_timer(200);
+        }
+        let (paths, done) = f.results.lock().unwrap().clone();
+        while f.icons.len() < paths.len() {
+            let p = &paths[f.icons.len()];
+            let icon = if p.is_dir() { icons::icon_or_doc("folder", 16) } else { icons::icon_or_doc(xdg::file_kind(p).1, 16) };
+            f.icons.push(icon);
+        }
+        let names: Vec<String> = paths.iter().map(|p| format!("{}   —   {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), p.parent().map(|q| q.display().to_string()).unwrap_or_default())).collect();
+        let rows: Vec<neoui::ListRow> = names.iter().zip(f.icons.iter()).map(|(n, i)| neoui::ListRow { text: n, icon: Some(i), enabled: true }).collect();
+        let r = ui.list(Rect::new(16, 72, w - 32, h - 110), &rows, &mut f.list);
+        let status = if paths.is_empty() && !done && f.query.text.is_empty() {
+            "Type part of a name and click Find.".to_string()
+        } else {
+            format!("{} item{} found{}", paths.len(), if paths.len() == 1 { "" } else { "s" }, if done { "" } else { " so far…" })
+        };
+        ui.small(16, h - 22, &status);
+        let sel = f.list.selected.and_then(|s| paths.get(s).cloned());
+        if ui.button_ex(Rect::new(w - 180, h - 32, 76, 20), "Reveal", false, sel.is_some()) {
+            if let Some(p) = sel.clone() {
+                self.open_path(ui.cx, &p);
+            }
+        }
+        let open = ui.button_ex(Rect::new(w - 92, h - 32, 76, 20), "Open", false, sel.is_some());
+        if let (Some(a), true) = (r.activated.and_then(|a| paths.get(a).cloned()), true) {
+            if a.is_dir() {
+                self.open_loc(ui.cx, Loc::Dir(a));
+            } else {
+                xdg::open_file(&a);
+            }
+        } else if open {
+            if let Some(p) = sel {
+                if p.is_dir() {
+                    self.open_loc(ui.cx, Loc::Dir(p));
+                } else {
+                    xdg::open_file(&p);
+                }
+            }
+        }
+        if !done {
+            ui.frame_in(250);
+        }
+    }
+}

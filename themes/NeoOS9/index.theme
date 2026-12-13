@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=NeoOS9
+Comment=NeoOS 9 Silver Coat look for GTK 3 applications
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=NeoOS9
+IconTheme=Adwaita

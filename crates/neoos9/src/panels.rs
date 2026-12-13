@@ -1,0 +1,1226 @@
+//! Control Panels. Each is its own small window: `neoos9 panel <name>`.
+
+use crate::apps::{change_settings, local_tm, output, run_cmd};
+use crate::catalog;
+use neoui::xdg::{self, DesktopEntry};
+use neoui::{App, Cx, ListRow, ListState, Menu, MenuItem, TextBuf, Ui, WinId, WindowSpec};
+use platinum::theme::{self, ACCENTS, HIGHLIGHTS};
+use platinum::widgets as pw;
+use platinum::canvas::rgb_hex;
+use platinum::{font, frame, gray, icons, Canvas, Image, Rect, Settings, BLACK, WHITE};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Appearance,
+    DateTime,
+    General,
+    Keyboard,
+    Mouse,
+    Monitors,
+    Sound,
+    Energy,
+    Startup,
+    Network,
+    MenuOptions,
+    ControlStrip,
+}
+
+const KINDS: &[(&str, Kind, i32, i32)] = &[
+    ("appearance", Kind::Appearance, 480, 380),
+    ("datetime", Kind::DateTime, 420, 330),
+    ("general", Kind::General, 440, 330),
+    ("keyboard", Kind::Keyboard, 380, 250),
+    ("mouse", Kind::Mouse, 380, 270),
+    ("monitors", Kind::Monitors, 440, 300),
+    ("sound", Kind::Sound, 420, 420),
+    ("energy", Kind::Energy, 400, 220),
+    ("startup", Kind::Startup, 460, 380),
+    ("network", Kind::Network, 460, 320),
+    ("menu", Kind::MenuOptions, 420, 340),
+    ("controlstrip", Kind::ControlStrip, 420, 344),
+];
+
+pub(crate) struct XrandrOutput {
+    pub name: String,
+    pub connected: bool,
+    pub current: Option<String>,
+    pub modes: Vec<(String, Vec<String>)>,
+    pub primary: bool,
+}
+
+pub struct Panel {
+    kind: Kind,
+    name: &'static str,
+    win: WinId,
+    tab: usize,
+    // Appearance
+    patterns: Vec<(String, String)>,
+    pat_list: ListState,
+    pat_preview: Option<(String, Image)>,
+    sounds: Vec<String>,
+    sound_list: ListState,
+    // Date & time
+    zones: Vec<String>,
+    zone_list: ListState,
+    zone_filter: TextBuf,
+    date_field: TextBuf,
+    time_field: TextBuf,
+    // General
+    disk_name: TextBuf,
+    terminal: TextBuf,
+    // Mouse
+    dbl_flash: Option<std::time::Instant>,
+    // Monitors
+    outputs: Vec<XrandrOutput>,
+    out_sel: usize,
+    mode_sel: usize,
+    rate_sel: usize,
+    // Sound
+    volume: i32,
+    muted: bool,
+    sinks: Vec<(String, String)>,
+    sink_sel: usize,
+    // Startup & menu items
+    items: Vec<String>,
+    item_list: ListState,
+    autostart: Vec<(PathBuf, String, bool)>,
+    picker: Option<(WinId, ListState)>,
+    apps: Vec<DesktopEntry>,
+    app_icons: Vec<Image>,
+    // Network
+    net_rows: Vec<(String, String)>,
+    status: String,
+    download: Option<std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
+}
+
+pub fn run(args: Vec<String>) {
+    let which = args.first().cloned().unwrap_or_default();
+    let Some(&(id, kind, w, h)) = KINDS.iter().find(|k| k.0 == which) else {
+        eprintln!("usage: neoos9 panel <{}>", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join("|"));
+        std::process::exit(2);
+    };
+    let b = catalog::find(&format!("panel:{id}")).unwrap();
+    let name = b.name;
+    let icon = catalog::icon(b, 32);
+    neoui::run(name, &format!("NeoOS9-Panel-{id}"), Some(icon.clone()), move |cx| {
+        let win = cx.open_window(WindowSpec::new(name, w, h).fixed().at(150, 70).icon(Some(icon)));
+        let s = &cx.settings;
+        let mut p = Panel {
+            kind,
+            name,
+            win,
+            tab: 0,
+            patterns: vec![],
+            pat_list: ListState::default(),
+            pat_preview: None,
+            sounds: vec![],
+            sound_list: ListState::default(),
+            zones: vec![],
+            zone_list: ListState::default(),
+            zone_filter: TextBuf::new(""),
+            date_field: TextBuf::new(""),
+            time_field: TextBuf::new(""),
+            disk_name: TextBuf::new(s.str_or("disk-name", "NeoOS HD")),
+            terminal: TextBuf::new(s.str_or("terminal", "")),
+            dbl_flash: None,
+            outputs: vec![],
+            out_sel: 0,
+            mode_sel: 0,
+            rate_sel: 0,
+            volume: 50,
+            muted: false,
+            sinks: vec![],
+            sink_sel: 0,
+            items: vec![],
+            item_list: ListState::default(),
+            autostart: vec![],
+            picker: None,
+            apps: vec![],
+            app_icons: vec![],
+            net_rows: vec![],
+            status: String::new(),
+            download: None,
+        };
+        p.load(cx);
+        p
+    });
+}
+
+// ---- helpers ------------------------------------------------------------------------
+
+fn startup_path() -> PathBuf {
+    theme::config_dir().join("startup-items")
+}
+
+fn read_lines(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+fn current_zone() -> String {
+    if let Ok(t) = std::fs::read_link("/etc/localtime") {
+        let s = t.to_string_lossy().to_string();
+        if let Some(i) = s.find("zoneinfo/") {
+            return s[i + 9..].to_string();
+        }
+    }
+    std::fs::read_to_string("/etc/timezone").map(|s| s.trim().to_string()).unwrap_or_else(|_| "UTC".into())
+}
+
+fn list_zones() -> Vec<String> {
+    let mut v = vec![];
+    let root = Path::new("/usr/share/zoneinfo");
+    fn walk(root: &Path, d: &Path, v: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(|c: char| c.is_lowercase()) || name.contains('.') || ["posix", "right", "Etc", "SystemV", "US", "Brazil", "Canada", "Chile", "Mexico"].contains(&name.as_str()) {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, v);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                let r = rel.to_string_lossy().to_string();
+                if r.contains('/') || r == "UTC" {
+                    v.push(r);
+                }
+            }
+        }
+    }
+    walk(root, root, &mut v);
+    v.sort();
+    v
+}
+
+pub(crate) fn parse_xrandr() -> Vec<XrandrOutput> {
+    let mut v: Vec<XrandrOutput> = vec![];
+    for l in output("xrandr", &["--query"]).lines() {
+        if !l.starts_with(' ') {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() >= 2 && (f[1] == "connected" || f[1] == "disconnected") {
+                v.push(XrandrOutput { name: f[0].into(), connected: f[1] == "connected", current: None, modes: vec![], primary: f.contains(&"primary") });
+            }
+        } else if let Some(o) = v.last_mut() {
+            let mut f = l.split_whitespace();
+            let Some(mode) = f.next() else { continue };
+            let mut rates = vec![];
+            for r in f {
+                let clean = r.trim_end_matches(['*', '+']);
+                if r.contains('*') {
+                    o.current = Some(mode.to_string());
+                }
+                if !clean.is_empty() {
+                    rates.push(clean.to_string());
+                }
+            }
+            o.modes.push((mode.to_string(), rates));
+        }
+    }
+    v.retain(|o| o.connected);
+    v
+}
+
+pub(crate) fn get_volume() -> Option<(i32, bool)> {
+    let v = output("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]);
+    if let Some(pct) = v.split('/').nth(1).and_then(|s| s.trim().trim_end_matches('%').parse::<i32>().ok()) {
+        let mute = output("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]).contains("yes");
+        return Some((pct, mute));
+    }
+    let a = output("amixer", &["get", "Master"]);
+    let pct = a.split('[').find_map(|s| s.split_once("%]").and_then(|(n, _)| n.parse::<i32>().ok()))?;
+    Some((pct, a.contains("[off]")))
+}
+
+pub(crate) fn set_volume(pct: i32, mute: bool) {
+    if xdg::which("pactl").is_some() {
+        let _ = run_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")]);
+        let _ = run_cmd("pactl", &["set-sink-mute", "@DEFAULT_SINK@", if mute { "1" } else { "0" }]);
+    } else {
+        let _ = run_cmd("amixer", &["-q", "set", "Master", &format!("{pct}%"), if mute { "mute" } else { "unmute" }]);
+    }
+}
+
+fn autostart_entries() -> Vec<(PathBuf, String, bool)> {
+    let home = theme::home();
+    let user_dir = home.join(".config/autostart");
+    let mut seen = std::collections::HashMap::new();
+    for dir in [PathBuf::from("/etc/xdg/autostart"), user_dir.clone()] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".desktop") {
+                continue;
+            }
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            let Some(de) = DesktopEntry::parse(&e.path(), &name) else { continue };
+            if !de.only_show_in.is_empty() && !de.only_show_in.iter().any(|d| d == "NeoOS9") {
+                continue;
+            }
+            let enabled = !de.hidden && !text.contains("X-GNOME-Autostart-enabled=false");
+            seen.insert(name.clone(), (user_dir.join(&name), de.name.clone(), enabled));
+        }
+    }
+    let mut v: Vec<_> = seen.into_values().collect();
+    v.sort_by_key(|e| e.1.to_lowercase());
+    v
+}
+
+fn set_autostart(user_file: &Path, enabled: bool) {
+    let name = user_file.file_name().unwrap().to_string_lossy().to_string();
+    let text = std::fs::read_to_string(user_file).or_else(|_| std::fs::read_to_string(Path::new("/etc/xdg/autostart").join(&name))).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().filter(|l| !l.starts_with("Hidden=")).map(String::from).collect();
+    if !enabled {
+        // Hidden goes in the [Desktop Entry] group, right after its header.
+        let at = lines.iter().position(|l| l.trim() == "[Desktop Entry]").map(|i| i + 1).unwrap_or(0);
+        lines.insert(at, "Hidden=true".into());
+    }
+    let _ = std::fs::create_dir_all(user_file.parent().unwrap());
+    let _ = std::fs::write(user_file, lines.join("\n") + "\n");
+}
+
+fn wallpaper_modes() -> [(&'static str, &'static str); 5] {
+    [("fill", "Fill Screen"), ("fit", "Fit to Screen"), ("stretch", "Stretch"), ("center", "Center"), ("tile", "Tile")]
+}
+
+// ---- the panel -------------------------------------------------------------------------
+
+impl Panel {
+    fn load(&mut self, cx: &mut Cx) {
+        match self.kind {
+            Kind::Appearance => {
+                self.patterns = theme::all_patterns();
+                let cur = cx.settings.pattern_id().to_string();
+                self.pat_list.selected = self.patterns.iter().position(|p| p.0 == cur);
+                self.sounds = theme::sound_names();
+                let cur = cx.settings.alert_sound().to_string();
+                self.sound_list.selected = self.sounds.iter().position(|s| *s == cur);
+            }
+            Kind::Sound => {
+                self.sounds = theme::sound_names();
+                let cur = cx.settings.alert_sound().to_string();
+                self.sound_list.selected = self.sounds.iter().position(|s| *s == cur);
+                if let Some((v, m)) = get_volume() {
+                    self.volume = v;
+                    self.muted = m;
+                }
+                let def = output("pactl", &["get-default-sink"]).trim().to_string();
+                for l in output("pactl", &["list", "short", "sinks"]).lines() {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    if f.len() > 1 {
+                        self.sinks.push((f[1].to_string(), f[1].replace("alsa_output.", "").replace('_', " ").replace('.', " ")));
+                    }
+                }
+                self.sink_sel = self.sinks.iter().position(|s| s.0 == def).unwrap_or(0);
+            }
+            Kind::DateTime => {
+                self.zones = list_zones();
+                let cur = current_zone();
+                self.zone_list.selected = self.zones.iter().position(|z| *z == cur);
+                if let Some(i) = self.zone_list.selected {
+                    self.zone_list.top = (i as i32 - 3).max(0) * pw::LIST_ROW_H;
+                }
+                let tm = local_tm();
+                self.date_field.set(&format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday));
+                self.time_field.set(&format!("{:02}:{:02}", tm.tm_hour, tm.tm_min));
+                cx.set_timer(1000);
+            }
+            Kind::Monitors => {
+                self.outputs = parse_xrandr();
+                self.select_output(0);
+            }
+            Kind::Startup => {
+                self.items = read_lines(&startup_path());
+                self.autostart = autostart_entries();
+            }
+            Kind::MenuOptions => self.load_menu_items(),
+            Kind::Network => self.load_net(),
+            _ => {}
+        }
+    }
+
+    fn load_menu_items(&mut self) {
+        let dir = crate::menubar::menu_items_dir();
+        let mut v: Vec<String> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        v.sort_by_key(|s| s.to_lowercase());
+        self.items = v;
+    }
+
+    fn load_net(&mut self) {
+        self.net_rows.clear();
+        let addrs = output("ip", &["-brief", "address"]);
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            for n in names {
+                let state = std::fs::read_to_string(format!("/sys/class/net/{n}/operstate")).unwrap_or_default().trim().to_string();
+                let wifi = Path::new(&format!("/sys/class/net/{n}/wireless")).exists();
+                let ip = addrs.lines().find(|l| l.split_whitespace().next() == Some(&n)).map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join("  ")).unwrap_or_default();
+                let kind = if n == "lo" { "Loopback" } else if wifi { "Wi-Fi" } else { "Ethernet" };
+                self.net_rows.push((format!("{n} ({kind})"), format!("{}{}", if state == "up" { "Connected" } else if state == "unknown" { "Active" } else { "Not connected" }, if ip.is_empty() { String::new() } else { format!(" — {ip}") })));
+            }
+        }
+        let ssid = output("iwgetid", &["-r"]).trim().to_string();
+        if !ssid.is_empty() {
+            self.net_rows.push(("Wi-Fi network".into(), ssid));
+        }
+        self.net_rows.push(("Computer name".into(), std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()));
+    }
+
+    fn select_output(&mut self, i: usize) {
+        self.out_sel = i;
+        if let Some(o) = self.outputs.get(i) {
+            self.mode_sel = o.current.as_ref().and_then(|c| o.modes.iter().position(|m| &m.0 == c)).unwrap_or(0);
+            self.rate_sel = 0;
+        }
+    }
+
+    fn ensure_apps(&mut self) {
+        if self.apps.is_empty() {
+            self.apps = xdg::applications();
+            self.app_icons = self.apps.iter().map(|e| e.icon_image(16).unwrap_or_else(|| icons::icon_or_doc("application", 16))).collect();
+        }
+    }
+
+    fn open_picker(&mut self, cx: &mut Cx) {
+        self.ensure_apps();
+        if let Some((w, _)) = &self.picker {
+            cx.activate(*w);
+            return;
+        }
+        let (x, y) = cx.centered(Some(self.win), 320, 360);
+        let w = cx.open_window(WindowSpec::new("Choose an Application", 320, 360).at(x, y).fixed().transient(self.win));
+        self.picker = Some((w, ListState::default()));
+    }
+
+    fn picker_ui(&mut self, ui: &mut Ui) {
+        let (w, h) = (ui.w, ui.h);
+        ui.label(14, 22, "Choose an application:");
+        let rows: Vec<ListRow> = self.apps.iter().zip(self.app_icons.iter()).map(|(e, i)| ListRow { text: &e.name, icon: Some(i), enabled: true }).collect();
+        let Some((_, st)) = self.picker.as_mut() else { return };
+        let r = ui.list(Rect::new(14, 32, w - 28, h - 76), &rows, st);
+        let sel = st.selected;
+        let ok = ui.default_button(Rect::new(w - 90, h - 34, 76, 20), "Add") || r.activated.is_some();
+        let cancel = ui.cancel_button(Rect::new(w - 176, h - 34, 76, 20), "Cancel");
+        if ok {
+            if let Some(e) = sel.and_then(|i| self.apps.get(i)).cloned() {
+                self.add_app(&e);
+                ui.cx.redraw(self.win);
+            }
+        }
+        if ok || cancel {
+            let (pw, _) = self.picker.take().unwrap();
+            ui.cx.close(pw);
+        }
+    }
+
+    fn add_app(&mut self, e: &DesktopEntry) {
+        match self.kind {
+            Kind::Startup => {
+                self.items.push(e.path.display().to_string());
+                self.save_startup();
+            }
+            Kind::MenuOptions => {
+                let dir = crate::menubar::menu_items_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::os::unix::fs::symlink(&e.path, dir.join(&e.id));
+                self.load_menu_items();
+            }
+            _ => {}
+        }
+    }
+
+    fn save_startup(&self) {
+        let _ = std::fs::create_dir_all(theme::config_dir());
+        let _ = std::fs::write(startup_path(), self.items.join("\n") + "\n");
+    }
+
+    // ---- individual panels ----------------------------------------------------------------
+
+    fn appearance(&mut self, ui: &mut Ui) {
+        let (w, h) = (ui.w, ui.h);
+        let mut tab = self.tab;
+        let pane = ui.tabs(Rect::new(10, 10, w - 20, h - 20), &["Appearance", "Desktop", "Sound", "Options"], &mut tab);
+        self.tab = tab;
+        let (px, py) = (pane.x + 14, pane.y + 14);
+        let s = ui.cx.settings.clone();
+        match self.tab {
+            0 => {
+                ui.label(px, py + 14, "Accent Color:");
+                let names: Vec<String> = ACCENTS.iter().map(|a| a.1.to_string()).collect();
+                let mut sel = ACCENTS.iter().position(|a| a.0 == s.accent_id()).unwrap_or(0);
+                if ui.popup(Rect::new(px + 110, py, 150, 20), &names, &mut sel) {
+                    let id = ACCENTS[sel].0;
+                    change_settings(ui.cx, |s| s.set("accent", id));
+                }
+                // Swatch.
+                let ac = s.accent();
+                for (i, c) in [ac.light, ac.body, ac.dark, ac.shadow].iter().enumerate() {
+                    ui.c.fill(Rect::new(px + 272 + i as i32 * 14, py + 3, 12, 14), *c);
+                    ui.c.outline(Rect::new(px + 272 + i as i32 * 14, py + 3, 12, 14), BLACK);
+                }
+                ui.label(px, py + 44, "Highlight Color:");
+                let hnames: Vec<String> = HIGHLIGHTS.iter().map(|h| h.0.to_string()).collect();
+                let cur = s.highlight() & 0xFF_FFFF;
+                let mut hsel = HIGHLIGHTS.iter().position(|h| h.1 == cur).unwrap_or(0);
+                if ui.popup(Rect::new(px + 110, py + 30, 150, 20), &hnames, &mut hsel) {
+                    let v = format!("#{:06X}", HIGHLIGHTS[hsel].1);
+                    change_settings(ui.cx, |s| s.set("highlight", &v));
+                }
+                ui.c.fill(Rect::new(px + 272, py + 33, 54, 14), rgb_hex(HIGHLIGHTS[hsel].1));
+                ui.c.outline(Rect::new(px + 272, py + 33, 54, 14), BLACK);
+                // A preview window.
+                let pr = Rect::new(px, py + 66, pane.w - 28, pane.h - 96);
+                let mut c = Canvas::new(pr.w, pr.h);
+                c.clear(gray(0xE));
+                let st = frame::FrameState { style: frame::Style::Document, w: pr.w - 20, h: pr.h - 14, active: true, collapsed: false, has_close: true, has_zoom: true, has_collapse: true, has_grow: true, pressed: frame::Part::None, title: "Preview" };
+                c.push(Rect::new(10, 6, pr.w, pr.h));
+                frame::paint(&mut c, &st, gray(0xC));
+                let inner = Rect::new(frame::LEFT, frame::TOP, st.w - frame::LEFT - frame::RIGHT, st.h - frame::TOP - frame::BOTTOM);
+                c.fill(inner, WHITE);
+                let f = font::views();
+                f.draw(&mut c, inner.x + 8, inner.y + 18, "Selected text looks like this.", BLACK);
+                let sel_r = Rect::new(inner.x + 6, inner.y + 26, f.width("Highlighted words") + 4, 13);
+                c.fill(sel_r, s.highlight());
+                f.draw(&mut c, inner.x + 8, inner.y + 36, "Highlighted words", BLACK);
+                let g = pw::scroll_geom(inner.h - 15, 30, 100, 40, true);
+                pw::scrollbar(&mut c, Rect::new(inner.right() - 16, inner.y - 1, 16, inner.h - 14), true, &g, pw::SbPart::None, true, &ac);
+                pw::progress(&mut c, inner.x + 8, inner.y + 52, inner.w - 40, 0.6, &ac);
+                pw::slider(&mut c, inner.x + 8, inner.y + 66, inner.w - 40, 5, 2, true, &ac, true);
+                c.pop();
+                ui.image(&Image { w: c.w, h: c.h, px: c.px }, pr.x, pr.y);
+            }
+            1 => {
+                ui.label(px, py + 10, "Patterns:");
+                let names: Vec<String> = self.patterns.iter().map(|p| p.1.clone()).collect();
+                let rows: Vec<ListRow> = names.iter().map(|n| ListRow { text: n, icon: None, enabled: true }).collect();
+                let lr = ui.list(Rect::new(px, py + 18, 160, pane.h - 120), &rows, &mut self.pat_list);
+                let sel_id = self.pat_list.selected.and_then(|i| self.patterns.get(i)).map(|p| p.0.clone());
+                // Preview.
+                let prv = Rect::new(px + 176, py + 18, pane.w - 204, 130);
+                if let Some(id) = &sel_id {
+                    if self.pat_preview.as_ref().map(|p| &p.0) != Some(id) {
+                        self.pat_preview = Some((id.clone(), theme::pattern(id)));
+                    }
+                }
+                if let Some(wall) = s.wallpaper().filter(|_| sel_id.as_deref() == Some(s.pattern_id())) {
+                    if let Some(img) = xdg::load_image(&wall, 256) {
+                        ui.c.image_scaled(&img, prv);
+                    }
+                } else if let Some((_, img)) = &self.pat_preview {
+                    ui.c.push_clip(prv);
+                    ui.c.tile(img, prv, prv.x, prv.y);
+                    ui.c.pop();
+                }
+                ui.c.outline(prv.inset(-1), BLACK);
+                if lr.changed || lr.activated.is_some() {
+                    if let Some(id) = sel_id.clone() {
+                        change_settings(ui.cx, |s| {
+                            s.set("pattern", &id);
+                            s.set("wallpaper", "");
+                        });
+                    }
+                }
+                let by = py + 160;
+                ui.label(px + 176, by + 4, "Picture:");
+                let wall = s.wallpaper().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_else(|| "None".into());
+                ui.small(px + 236, by + 4, &font::views().truncate(&wall, pane.w - 270));
+                if ui.button(Rect::new(px + 176, by + 14, 110, 20), "Choose Picture…") {
+                    let dir = [theme::home().join("Pictures"), PathBuf::from("/usr/share/backgrounds"), PathBuf::from("/usr/share/wallpapers")].into_iter().find(|p| p.is_dir());
+                    ui.cx.ask_open(Some(self.win), "wallpaper", dir);
+                }
+                if ui.button_ex(Rect::new(px + 294, by + 14, 80, 20), "Remove", false, s.wallpaper().is_some()) {
+                    change_settings(ui.cx, |s| s.set("wallpaper", ""));
+                }
+                let modes = wallpaper_modes();
+                let mnames: Vec<String> = modes.iter().map(|m| m.1.to_string()).collect();
+                let mut msel = modes.iter().position(|m| m.0 == s.wallpaper_mode()).unwrap_or(0);
+                ui.label(px + 176, by + 58, "Position:");
+                if ui.popup(Rect::new(px + 236, by + 44, 120, 20), &mnames, &mut msel) {
+                    let m = modes[msel].0;
+                    change_settings(ui.cx, |s| s.set("wallpaper-mode", m));
+                }
+                ui.small(px, pane.bottom() - 30, "Add your own patterns (PNG) to:");
+                ui.small(px, pane.bottom() - 16, &format!("{}", theme::data_dir().join("patterns").display()));
+            }
+            2 => {
+                ui.label(px, py + 10, "Alert Sound:");
+                let rows: Vec<ListRow> = self.sounds.iter().map(|n| ListRow { text: n, icon: None, enabled: true }).collect();
+                let lr = ui.list(Rect::new(px, py + 18, 180, pane.h - 70), &rows, &mut self.sound_list);
+                if lr.changed || lr.clicked.is_some() {
+                    if let Some(n) = self.sound_list.selected.and_then(|i| self.sounds.get(i)).cloned() {
+                        theme::play_sound(&n);
+                        change_settings(ui.cx, |s| s.set("alert-sound", &n));
+                    }
+                }
+                let tw = pane.right() - px - 214;
+                self.track_ui(ui, px + 196, py, tw);
+            }
+            _ => {
+                let opts: [(&str, &str, bool); 8] = [
+                    ("collapse-double-click", "Double-click title bar to collapse windows", true),
+                    ("smart-scrolling", "Smart scrolling (proportional scroll boxes)", true),
+                    ("live-drag", "Show window contents while dragging", true),
+                    ("grow-box", "Show grow box on windows", true),
+                    ("app-layers", "Bring all of an application's windows forward", true),
+                    ("desktop-icons", "Show disks and folders on the desktop", true),
+                    ("theme-gtk", "Use the NeoOS theme for GTK applications", true),
+                    ("::cursors", "Use Platinum pointer cursors in all applications", true),
+                ];
+                for (i, (k, label, def)) in opts.iter().enumerate() {
+                    let mut v = if *k == "::cursors" { s.str_or("cursor-theme", "NeoOS9") == "NeoOS9" } else { s.bool_or(k, *def) };
+                    if ui.checkbox(px, py + 6 + i as i32 * 22, label, &mut v) {
+                        let k = k.to_string();
+                        if k == "::cursors" {
+                            change_settings(ui.cx, |s| s.set("cursor-theme", if v { "NeoOS9" } else { "default" }));
+                            self.status = "Log out and back in to change the pointer in other applications.".into();
+                        } else {
+                            change_settings(ui.cx, |s| s.set_bool(&k, v));
+                        }
+                    }
+                }
+                let y = py + 6 + 8 * 22 + 6;
+                ui.label(px, y + 14, "Interface size:");
+                let mut sc = (s.scale() - 1) as usize;
+                if ui.popup_str(Rect::new(px + 110, y, 150, 20), &["Normal (1×)", "Large (2×)", "Huge (3×)"], &mut sc) {
+                    change_settings(ui.cx, |s| s.set("scale", &(sc + 1).to_string()));
+                    self.status = "Log out and back in for the new size to take full effect.".into();
+                }
+                if !self.status.is_empty() {
+                    ui.small(px, y + 40, &self.status);
+                }
+            }
+        }
+    }
+
+    fn datetime(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let tm = local_tm();
+        ui.group(Rect::new(12, 12, 190, 128), "Current Date & Time");
+        let mut s2 = s.clone();
+        s2.set_bool("clock-seconds", true);
+        ui.label(26, 44, &crate::menubar::format_time(&s2, &tm));
+        ui.small(26, 60, &crate::menubar::format_date(&tm, true));
+        ui.small(26, 84, "Date:");
+        ui.text_field(Rect::new(60, 70, 90, 22), &mut self.date_field);
+        ui.small(26, 110, "Time:");
+        ui.text_field(Rect::new(60, 96, 60, 22), &mut self.time_field);
+        if ui.button(Rect::new(128, 97, 62, 20), "Set") {
+            let when = format!("{} {}:00", self.date_field.text.trim(), self.time_field.text.trim());
+            self.status = match run_cmd("timedatectl", &["set-time", &when]).or_else(|_| run_cmd("sudo", &["-n", "date", "-s", &when])) {
+                Ok(()) => "The clock was set.".into(),
+                Err(e) => format!("Could not set the clock: {e}"),
+            };
+        }
+        ui.group(Rect::new(214, 12, w - 226, 128), "Menu Bar Clock");
+        let opts = [("clock-visible", "Show the clock", true), ("clock-24h", "24-hour time", false), ("clock-seconds", "Show seconds", false), ("clock-date", "Show the date", false)];
+        for (i, (k, label, def)) in opts.iter().enumerate() {
+            let mut v = s.bool_or(k, *def);
+            if ui.checkbox(228, 32 + i as i32 * 24, label, &mut v) {
+                let k = k.to_string();
+                change_settings(ui.cx, |s| s.set_bool(&k, v));
+            }
+        }
+        ui.group(Rect::new(12, 152, w - 24, ui.h - 164), "Time Zone");
+        let f = self.zone_filter.text.to_lowercase();
+        let shown: Vec<usize> = (0..self.zones.len()).filter(|&i| f.is_empty() || self.zones[i].to_lowercase().contains(&f)).collect();
+        let labels: Vec<String> = shown.iter().map(|&i| self.zones[i].replace('_', " ")).collect();
+        let rows: Vec<ListRow> = labels.iter().map(|l| ListRow { text: l, icon: None, enabled: true }).collect();
+        let cur = current_zone();
+        ui.small(26, 178, &format!("Current: {}", cur.replace('_', " ")));
+        ui.small(220, 178, "Find:");
+        let fr = ui.text_field(Rect::new(250, 164, w - 276, 22), &mut self.zone_filter);
+        if fr.changed {
+            self.zone_list = ListState::default();
+        }
+        let lr = ui.list(Rect::new(26, 190, w - 160, ui.h - 214), &rows, &mut self.zone_list);
+        let sel = self.zone_list.selected.and_then(|i| shown.get(i)).map(|&i| self.zones[i].clone());
+        if ui.button_ex(Rect::new(w - 124, 190, 96, 20), "Set Zone", false, sel.is_some()) || lr.activated.is_some() {
+            if let Some(z) = sel {
+                self.status = match run_cmd("timedatectl", &["set-timezone", &z]).or_else(|_| run_cmd("sudo", &["-n", "ln", "-sf", &format!("/usr/share/zoneinfo/{z}"), "/etc/localtime"])) {
+                    Ok(()) => format!("Time zone set to {}.", z.replace('_', " ")),
+                    Err(e) => format!("Could not set the time zone: {e}"),
+                };
+            }
+        }
+        if !self.status.is_empty() {
+            let lines = font::views().wrap(&self.status, 100);
+            for (i, l) in lines.iter().enumerate().take(5) {
+                ui.small(w - 124, 230 + i as i32 * 13, l);
+            }
+        }
+    }
+
+    fn general(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        ui.group(Rect::new(12, 12, w - 24, 92), "Desktop");
+        let opts = [("desktop-icons", "Show disks and folders on the desktop", true), ("seeker-restore-windows", "Reopen Seeker windows when you log in", true), ("open-text-in-scribe", "Open text files in Scribe", true)];
+        for (i, (k, label, def)) in opts.iter().enumerate() {
+            let mut v = s.bool_or(k, *def);
+            if ui.checkbox(26, 32 + i as i32 * 22, label, &mut v) {
+                let k = k.to_string();
+                change_settings(ui.cx, |s| s.set_bool(&k, v));
+            }
+        }
+        ui.group(Rect::new(12, 114, 200, 92), "Insertion Point Blinking");
+        let rates = [800i64, 530, 300];
+        let cur = s.caret_blink_ms();
+        let mut sel = rates.iter().position(|&r| r == cur).unwrap_or(1);
+        if ui.radio_group(26, 134, 22, &["Slow", "Medium", "Fast"], &mut sel) {
+            let v = rates[sel].to_string();
+            change_settings(ui.cx, |s| s.set("caret-blink-ms", &v));
+        }
+        ui.group(Rect::new(224, 114, w - 236, 92), "Menu Blinking");
+        let mut sel_mb = match s.menu_blinks() {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        if ui.radio_group(238, 134, 22, &["Off", "1 time", "3 times"], &mut sel_mb) {
+            let v = [0, 1, 3][sel_mb];
+            change_settings(ui.cx, |s| s.set("menu-blinks", &v.to_string()));
+        }
+        ui.group(Rect::new(12, 216, w - 24, ui.h - 228), "Names & Programs");
+        ui.small(26, 246, "Startup disk name:");
+        let r = ui.text_field(Rect::new(140, 232, w - 166, 22), &mut self.disk_name);
+        if r.changed {
+            let v = self.disk_name.text.clone();
+            change_settings(ui.cx, |s| s.set("disk-name", &v));
+        }
+        ui.small(26, 276, "Terminal program:");
+        let r = ui.text_field(Rect::new(140, 262, w - 166, 22), &mut self.terminal);
+        if r.changed {
+            let v = self.terminal.text.clone();
+            change_settings(ui.cx, |s| s.set("terminal", &v));
+        }
+        ui.small(140, 298, "Leave empty to find one automatically.");
+    }
+
+    fn keyboard(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let delays = [800, 600, 450, 300, 200];
+        let rates = [8, 15, 25, 35, 45, 60];
+        let d = s.int_or("key-repeat-delay", 450);
+        let r = s.int_or("key-repeat-rate", 25);
+        let mut di = delays.iter().position(|&x| x == d).unwrap_or(2) as i32;
+        let mut ri = rates.iter().position(|&x| x == r).unwrap_or(2) as i32;
+        ui.group(Rect::new(12, 12, w - 24, 76), "Key Repeat Rate");
+        ui.slider(30, 36, w - 60, rates.len() as i32, &mut ri);
+        ui.small(30, 76, "Slow");
+        ui.label_right(w - 30, 76, "Fast");
+        ui.group(Rect::new(12, 98, w - 24, 76), "Delay Until Repeat");
+        ui.slider(30, 122, w - 60, delays.len() as i32, &mut di);
+        ui.small(30, 162, "Long");
+        ui.label_right(w - 30, 162, "Short");
+        let (nd, nr) = (delays[di as usize], rates[ri as usize]);
+        if nd != d || nr != r {
+            change_settings(ui.cx, |s| {
+                s.set("key-repeat-delay", &nd.to_string());
+                s.set("key-repeat-rate", &nr.to_string());
+            });
+            crate::session::apply_saved_settings();
+        }
+        let mut on = s.get("key-repeat").map(|v| v != "0").unwrap_or(true);
+        if ui.checkbox(16, 192, "Repeat keys when held down", &mut on) {
+            change_settings(ui.cx, |s| s.set_bool("key-repeat", on));
+            if on {
+                let _ = run_cmd("xset", &["r", "on"]);
+            }
+            crate::session::apply_saved_settings();
+        }
+        ui.small(16, 230, "Try it:");
+        ui.text_field(Rect::new(60, 216, w - 76, 22), &mut self.time_field);
+    }
+
+    fn mouse(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let mut acc = (s.int_or("mouse-accel", 2) - 1).clamp(0, 6) as i32;
+        ui.group(Rect::new(12, 12, w - 24, 76), "Mouse Tracking");
+        if ui.slider(30, 36, w - 60, 7, &mut acc) {
+            change_settings(ui.cx, |s| s.set("mouse-accel", &(acc + 1).to_string()));
+            crate::session::apply_saved_settings();
+        }
+        ui.small(30, 76, "Slow");
+        ui.label_right(w - 30, 76, "Fast");
+        let speeds = [600i64, 400, 250];
+        let cur = s.double_click_ms();
+        let mut di = speeds.iter().position(|&x| x == cur).unwrap_or(1) as i32;
+        ui.group(Rect::new(12, 98, w - 24, 100), "Double-Click Speed");
+        if ui.slider(30, 122, w - 60, 3, &mut di) {
+            let v = speeds[di as usize];
+            change_settings(ui.cx, |s| s.set("double-click-ms", &v.to_string()));
+        }
+        ui.small(30, 162, "Slow");
+        ui.label_right(w - 30, 162, "Fast");
+        let target = Rect::new(w / 2 - 16, 160, 32, 32);
+        let lit = self.dbl_flash.map(|t| t.elapsed().as_millis() < 600).unwrap_or(false);
+        let img = icons::icon_or_doc("folder", 32);
+        ui.image(&if lit { img.darkened() } else { img }, target.x, target.y);
+        if ui.double_clicked_in(target) {
+            self.dbl_flash = Some(std::time::Instant::now());
+            ui.frame_in(650);
+        }
+        ui.small(16, 222, "Double-click the folder to test the speed.");
+        ui.small(16, 244, "Right-click or Control-click shows contextual menus.");
+    }
+
+    fn monitors(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        if self.outputs.is_empty() {
+            ui.label(16, 30, "No display information is available.");
+            ui.small(16, 50, "The xrandr program is needed to change displays.");
+            return;
+        }
+        ui.label(16, 28, "Display:");
+        let names: Vec<String> = self.outputs.iter().map(|o| format!("{}{}", o.name, if o.primary { " (main)" } else { "" })).collect();
+        let mut os = self.out_sel;
+        if ui.popup(Rect::new(110, 14, 200, 20), &names, &mut os) {
+            self.select_output(os);
+        }
+        let o = &self.outputs[self.out_sel];
+        ui.label(16, 60, "Resolution:");
+        let modes: Vec<String> = o.modes.iter().map(|m| m.0.replace('x', " × ")).collect();
+        let mut ms = self.mode_sel;
+        if ui.popup(Rect::new(110, 46, 200, 20), &modes, &mut ms) {
+            self.mode_sel = ms;
+            self.rate_sel = 0;
+        }
+        let rates: Vec<String> = o.modes.get(self.mode_sel).map(|m| m.1.iter().map(|r| format!("{r} Hz")).collect()).unwrap_or_default();
+        ui.label(16, 92, "Refresh rate:");
+        let mut rs = self.rate_sel;
+        if !rates.is_empty() && ui.popup(Rect::new(110, 78, 200, 20), &rates, &mut rs) {
+            self.rate_sel = rs;
+        }
+        let cur = o.current.clone().unwrap_or_default();
+        ui.small(16, 124, &format!("Currently: {}", cur.replace('x', " × ")));
+        let mut primary = o.primary;
+        if ui.checkbox(16, 136, "Show the menu bar on this display (main display)", &mut primary) && primary {
+            let name = o.name.clone();
+            if let Err(e) = run_cmd("xrandr", &["--output", &name, "--primary"]) {
+                self.status = e;
+            }
+            self.outputs = parse_xrandr();
+        }
+        if ui.default_button(Rect::new(w - 100, 170, 84, 20), "Apply") {
+            let o = &self.outputs[self.out_sel];
+            if let Some((mode, rates)) = o.modes.get(self.mode_sel) {
+                let mut args = vec!["--output".to_string(), o.name.clone(), "--mode".into(), mode.clone()];
+                if let Some(r) = rates.get(self.rate_sel) {
+                    args.push("--rate".into());
+                    args.push(r.clone());
+                }
+                let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                match run_cmd("xrandr", &a) {
+                    Ok(()) => {
+                        let (out, m) = (o.name.clone(), mode.clone());
+                        change_settings(ui.cx, |s| {
+                            s.set("monitor-output", &out);
+                            s.set("monitor-mode", &m);
+                        });
+                        self.status = "The display was changed. NeoOS will use it again next time you log in.".into();
+                    }
+                    Err(e) => self.status = format!("The display could not be changed: {e}"),
+                }
+                self.outputs = parse_xrandr();
+            }
+        }
+        if ui.button(Rect::new(w - 196, 170, 88, 20), "Refresh") {
+            self.outputs = parse_xrandr();
+            self.select_output(self.out_sel.min(self.outputs.len().saturating_sub(1)));
+        }
+        let lines = font::views().wrap(&self.status, w - 32);
+        for (i, l) in lines.iter().enumerate().take(4) {
+            ui.small(16, 214 + i as i32 * 13, l);
+        }
+        ui.small(16, ui.h - 12, "Interface size is in Appearance ▸ Options.");
+    }
+
+    fn sound(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        ui.group(Rect::new(12, 12, w - 24, 100), "Output");
+        let mut v = (self.volume / 10).clamp(0, 10);
+        if ui.slider(30, 34, w - 60, 11, &mut v) {
+            self.volume = v * 10;
+            set_volume(self.volume, self.muted);
+            theme::play_sound(ui.cx.settings.alert_sound());
+        }
+        ui.small(30, 72, "Quiet");
+        ui.label_right(w - 30, 72, "Loud");
+        if ui.checkbox(26, 84, "Mute", &mut self.muted) {
+            set_volume(self.volume, self.muted);
+        }
+        if !self.sinks.is_empty() {
+            let names: Vec<String> = self.sinks.iter().map(|s| s.1.clone()).collect();
+            let mut si = self.sink_sel;
+            if ui.popup(Rect::new(110, 82, w - 138, 20), &names, &mut si) {
+                self.sink_sel = si;
+                let _ = run_cmd("pactl", &["set-default-sink", &self.sinks[si].0]);
+            }
+        }
+        ui.group(Rect::new(12, 124, w - 24, 148), "Alert Sound");
+        let rows: Vec<ListRow> = self.sounds.iter().map(|n| ListRow { text: n, icon: None, enabled: true }).collect();
+        let lr = ui.list(Rect::new(26, 144, 160, 114), &rows, &mut self.sound_list);
+        if lr.changed || lr.clicked.is_some() {
+            if let Some(n) = self.sound_list.selected.and_then(|i| self.sounds.get(i)).cloned() {
+                theme::play_sound(&n);
+                change_settings(ui.cx, |s| s.set("alert-sound", &n));
+            }
+        }
+        ui.small(200, 156, "Click a sound to hear it.");
+        ui.small(200, 184, "Add your own .wav files to:");
+        for (i, l) in font::views().wrap(&theme::data_dir().join("sounds").display().to_string(), w - 226).iter().enumerate().take(3) {
+            ui.small(200, 198 + i as i32 * 13, l);
+        }
+        ui.group(Rect::new(12, 284, w - 24, ui.h - 296), "Interface Sounds");
+        self.track_ui(ui, 26, 302, w - 52);
+    }
+
+    /// The theme sound track: on/off, categories, and getting the sounds.
+    fn track_ui(&mut self, ui: &mut Ui, x: i32, y: i32, w: i32) {
+        let s = ui.cx.settings.clone();
+        ui.label(x, y + 14, "Sound set:");
+        let mut on = if s.str_or("sound-track", "platinum") == "none" { 1 } else { 0 };
+        if ui.popup_str(Rect::new(x + 76, y, (w - 76).min(160), 20), &["Platinum Sounds", "None"], &mut on) {
+            change_settings(ui.cx, |s| s.set("sound-track", if on == 0 { "platinum" } else { "none" }));
+            platinum::sound::configure(&ui.cx.settings);
+            platinum::sound::ui(platinum::sound::Ui::MenuSelect);
+        }
+        let cats = [("sounds-menus", "Menus"), ("sounds-windows", "Windows"), ("sounds-controls", "Controls"), ("sounds-finder", "Seeker")];
+        for (i, (k, label)) in cats.iter().enumerate() {
+            let mut v = s.bool_or(k, true);
+            let r = (i % 2, i / 2);
+            let cx0 = x + if w > 300 { r.0 as i32 * (w / 2) } else { 0 };
+            let cy0 = y + 32 + if w > 300 { r.1 as i32 * 22 } else { i as i32 * 22 };
+            if ui.checkbox_ex(cx0, cy0, label, &mut v, on == 0) {
+                let k = k.to_string();
+                change_settings(ui.cx, |s| s.set_bool(&k, v));
+                platinum::sound::configure(&ui.cx.settings);
+            }
+        }
+        let by = y + if w > 300 { 78 } else { 120 };
+        let installed = platinum::sound::track_dir().is_some();
+        let busy = self.download.as_ref().map(|d| d.lock().unwrap().is_none()).unwrap_or(false);
+        if let Some(d) = &self.download {
+            if let Some(r) = d.lock().unwrap().clone() {
+                self.status = match r {
+                    Ok(()) => "The Platinum sounds are installed.".into(),
+                    Err(e) => format!("Could not get the sounds: {e}"),
+                };
+            }
+        }
+        if busy {
+            ui.small(x, by + 14, "Downloading the Platinum sounds…");
+            ui.frame_in(300);
+        } else if !installed {
+            ui.small(x, by + 14, "The Platinum sounds are not installed.");
+            if ui.button(Rect::new(x, by + 22, 160, 20), "Get Platinum Sounds") {
+                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                self.download = Some(slot.clone());
+                std::thread::spawn(move || {
+                    let r = platinum::sound::download(&theme::data_dir().join("sounds/platinum"));
+                    *slot.lock().unwrap() = Some(r);
+                });
+            }
+        }
+        if self.download.is_some() && !busy {
+            // Beside the button when it shows, so the text stays in the window.
+            let (tx, ty) = if installed { (x, by + 14) } else { (x + 170, by + 30) };
+            let lines = font::views().wrap(&self.status, w - (tx - x));
+            for (i, l) in lines.iter().enumerate().take(2) {
+                ui.small(tx, ty + i as i32 * 13, l);
+            }
+        }
+    }
+
+    fn energy(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let steps = [0i64, 1, 2, 5, 10, 15, 30, 60];
+        let cur = s.int_or("display-sleep-min", 10);
+        let mut i = steps.iter().position(|&x| x == cur).unwrap_or(4) as i32;
+        ui.group(Rect::new(12, 12, w - 24, 100), "Put the display to sleep after");
+        if ui.slider(30, 36, w - 60, steps.len() as i32, &mut i) {
+            let v = steps[i as usize];
+            change_settings(ui.cx, |s| s.set("display-sleep-min", &v.to_string()));
+            crate::session::apply_saved_settings();
+        }
+        let v = steps[i as usize];
+        ui.small(30, 76, "Never");
+        ui.label_right(w - 30, 76, "1 hour");
+        ui.label_centered(w / 2, 100, &if v == 0 { "Never".to_string() } else { format!("{v} minute{}", if v == 1 { "" } else { "s" }) });
+        if ui.button(Rect::new(16, 128, 120, 20), "Sleep Now") {
+            if let Err(e) = catalog::sleep() {
+                ui.cx.alert(Some(self.win), "err", "stop", "The computer could not go to sleep.", &e, &["OK"]);
+            }
+        }
+        if ui.button(Rect::new(146, 128, 150, 20), "Turn Off Display Now") {
+            let _ = run_cmd("xset", &["dpms", "force", "off"]);
+        }
+        if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+            let mut y = 172;
+            for e in rd.flatten() {
+                if let Ok(cap) = std::fs::read_to_string(e.path().join("capacity")) {
+                    let st = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+                    ui.small(16, y, &format!("Battery: {}% ({})", cap.trim(), st.trim()));
+                    let frac = cap.trim().parse::<f32>().unwrap_or(0.0) / 100.0;
+                    ui.progress(160, y - 10, w - 180, frac);
+                    y += 20;
+                }
+            }
+        }
+    }
+
+    fn control_strip(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let shown = s.bool_or("control-strip", true);
+        ui.group(Rect::new(12, 12, w - 24, 104), "Control Strip");
+        let mut sel = if shown { 0 } else { 1 };
+        if ui.radio_group(26, 32, 22, &["Show Control Strip", "Hide Control Strip"], &mut sel) {
+            change_settings(ui.cx, |s| s.set_bool("control-strip", sel == 0));
+        }
+        let mut side = if s.str_or("control-strip-side", "left") == "right" { 1 } else { 0 };
+        ui.label(210, 46, "Side:");
+        if ui.popup_str(Rect::new(250, 32, w - 280, 20), &["Left", "Right"], &mut side) {
+            change_settings(ui.cx, |s| s.set("control-strip-side", if side == 1 { "right" } else { "left" }));
+        }
+        ui.small(26, 92, "Click the strip's tab to tuck it away. Drag the tab");
+        ui.small(26, 105, "to move the strip up, down or to the other side.");
+        ui.group(Rect::new(12, 128, w - 24, 112), "Modules");
+        let off: Vec<String> = s.str_or("control-strip-off", "").split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        for (i, (m, id, label)) in crate::strip::ALL.iter().enumerate() {
+            let (col, row) = (i as i32 % 2, i as i32 / 2);
+            let avail = m.available();
+            let mut v = avail && !off.iter().any(|o| o == id);
+            if ui.checkbox_ex(26 + col * 190, 148 + row * 24, label, &mut v, avail && shown) {
+                let mut off = off.clone();
+                off.retain(|o| o != id);
+                if !v {
+                    off.push(id.to_string());
+                }
+                let joined = off.join(",");
+                change_settings(ui.cx, |s| s.set("control-strip-off", &joined));
+            }
+        }
+        ui.group(Rect::new(12, 252, w - 24, 80), "System Tray");
+        ui.small(26, 274, "Status icons from your applications appear in:");
+        let mut loc = if s.str_or("tray-location", "auto") == "menubar" || !shown { 1 } else { 0 };
+        if ui.radio_group(26, 284, 22, &["The Control Strip", "The menu bar, beside the clock"], &mut loc) {
+            if loc == 0 && !shown {
+                change_settings(ui.cx, |s| {
+                    s.set("tray-location", "auto");
+                    s.set_bool("control-strip", true);
+                });
+            } else {
+                change_settings(ui.cx, |s| s.set("tray-location", if loc == 1 { "menubar" } else { "auto" }));
+            }
+        }
+    }
+
+    fn startup(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        ui.label(14, 22, "NeoOS opens these when you log in:");
+        let labels: Vec<String> = self
+            .items
+            .iter()
+            .map(|l| if l.ends_with(".desktop") { DesktopEntry::parse(Path::new(l), l).map(|e| e.name).unwrap_or_else(|| l.clone()) } else { l.clone() })
+            .collect();
+        let rows: Vec<ListRow> = labels.iter().map(|l| ListRow { text: l, icon: None, enabled: true }).collect();
+        ui.list(Rect::new(14, 30, w - 28, 130), &rows, &mut self.item_list);
+        if ui.button(Rect::new(14, 168, 120, 20), "Add Application…") {
+            self.open_picker(ui.cx);
+        }
+        if ui.button(Rect::new(142, 168, 120, 20), "Add Command…") {
+            ui.cx.ask_text(Some(self.win), "cmd", "Command to run when you log in:", "", "Add");
+        }
+        let sel = self.item_list.selected.filter(|&i| i < self.items.len());
+        if ui.button_ex(Rect::new(w - 94, 168, 80, 20), "Remove", false, sel.is_some()) {
+            if let Some(i) = sel {
+                self.items.remove(i);
+                self.item_list.selected = None;
+                self.save_startup();
+            }
+        }
+        ui.separator(14, w - 14, 200);
+        ui.label(14, 222, "Other programs that start automatically:");
+        let top = 232;
+        let rows_h = ui.h - top - 10;
+        let per = (rows_h / 20).max(1) as usize;
+        let mut toggled = None;
+        let mut scroll = self.item_list.top.max(0) as usize;
+        scroll = scroll.min(self.autostart.len().saturating_sub(per));
+        for (i, (path, name, enabled)) in self.autostart.iter().enumerate().skip(scroll).take(per) {
+            let mut v = *enabled;
+            if ui.checkbox(18, top + 2 + (i - scroll) as i32 * 20, &font::system().truncate(name, w - 70), &mut v) {
+                toggled = Some((i, path.clone(), v));
+            }
+        }
+        if let Some((i, p, v)) = toggled {
+            set_autostart(&p, v);
+            self.autostart[i].2 = v;
+        }
+        let mut sv = scroll as i32;
+        if self.autostart.len() > per && ui.scrollbar(Rect::new(w - 26, top, 16, rows_h), true, &mut sv, (self.autostart.len() - per) as i32, per as i32, 1) {
+            self.item_list.top = sv;
+        }
+    }
+
+    fn network(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let f = font::views();
+        let mut y = 26;
+        for (k, v) in &self.net_rows {
+            f.draw(ui.c, 16, y, k, BLACK);
+            for (i, l) in f.wrap(v, w - 190).iter().enumerate().take(2) {
+                f.draw(ui.c, 176, y + i as i32 * 13, l, gray(3));
+            }
+            y += 30;
+            if y > ui.h - 50 {
+                break;
+            }
+        }
+        let editors: [(&str, &[&str]); 4] = [("nm-connection-editor", &[]), ("cmst", &[]), ("connman-gtk", &[]), ("nmtui", &[])];
+        let avail = editors.iter().find(|e| xdg::which(e.0).is_some()).map(|e| e.0);
+        if ui.button_ex(Rect::new(w - 196, ui.h - 32, 180, 20), "Network Connections…", true, avail.is_some()) {
+            if let Some(cmd) = avail {
+                if cmd == "nmtui" {
+                    let mut t = xdg::terminal_command();
+                    if t.last().map(|l| l != "-e" && l != "--").unwrap_or(true) {
+                        t.push("-e".into());
+                    }
+                    t.push(cmd.to_string());
+                    let _ = xdg::spawn(&t, None);
+                } else {
+                    let _ = xdg::spawn(&[cmd.to_string()], None);
+                }
+            }
+        }
+        if ui.button(Rect::new(16, ui.h - 32, 90, 20), "Refresh") {
+            self.load_net();
+        }
+    }
+
+    fn menu_options(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        ui.label(14, 22, "Extra items in the NeoOS menu:");
+        let rows: Vec<ListRow> = self.items.iter().map(|l| ListRow { text: l.trim_end_matches(".desktop"), icon: None, enabled: true }).collect();
+        ui.list(Rect::new(14, 30, w - 28, ui.h - 120), &rows, &mut self.item_list);
+        let y = ui.h - 82;
+        if ui.button(Rect::new(14, y, 120, 20), "Add Application…") {
+            self.open_picker(ui.cx);
+        }
+        if ui.button(Rect::new(142, y, 100, 20), "Add File…") {
+            ui.cx.ask_open(Some(self.win), "menuitem", Some(theme::home()));
+        }
+        let sel = self.item_list.selected.filter(|&i| i < self.items.len());
+        if ui.button_ex(Rect::new(w - 94, y, 80, 20), "Remove", false, sel.is_some()) {
+            if let Some(i) = sel {
+                let _ = std::fs::remove_file(crate::menubar::menu_items_dir().join(&self.items[i]));
+                self.item_list.selected = None;
+                self.load_menu_items();
+            }
+        }
+        if ui.button(Rect::new(14, y + 30, 160, 20), "Show Folder in Seeker") {
+            let d = crate::menubar::menu_items_dir();
+            let _ = std::fs::create_dir_all(&d);
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into());
+            let _ = xdg::spawn(&[exe, "seeker".into(), d.to_string_lossy().to_string()], None);
+        }
+        ui.small(14, ui.h - 10, "Items appear between Seeker and the Control Panels.");
+    }
+}
+
+impl App for Panel {
+    fn ui(&mut self, ui: &mut Ui) {
+        if self.picker.as_ref().map(|p| p.0) == Some(ui.win) {
+            self.picker_ui(ui);
+            return;
+        }
+        match self.kind {
+            Kind::Appearance => self.appearance(ui),
+            Kind::DateTime => self.datetime(ui),
+            Kind::General => self.general(ui),
+            Kind::Keyboard => self.keyboard(ui),
+            Kind::Mouse => self.mouse(ui),
+            Kind::Monitors => self.monitors(ui),
+            Kind::Sound => self.sound(ui),
+            Kind::Energy => self.energy(ui),
+            Kind::Startup => self.startup(ui),
+            Kind::Network => self.network(ui),
+            Kind::MenuOptions => self.menu_options(ui),
+            Kind::ControlStrip => self.control_strip(ui),
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Cx) {
+        if self.kind == Kind::DateTime {
+            cx.redraw(self.win);
+            cx.set_timer(1000);
+        }
+    }
+
+    fn menus(&mut self, _win: WinId) -> Vec<Menu> {
+        vec![
+            Menu::new("File", vec![MenuItem::new("file.close", "Close Window").key("W"), MenuItem::sep(), MenuItem::new("app.quit", "Quit").key("Q")]),
+            neoui::std_menus::edit(false, false, true),
+            Menu::new("Help", vec![MenuItem::new("help.about", &format!("About {}…", self.name))]),
+        ]
+    }
+
+    fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
+        let about = catalog::BUILTINS.iter().find(|b| b.name == self.name).map(|b| b.about).unwrap_or("");
+        if id == "file.close" {
+            self.close(cx, win);
+            return;
+        }
+        crate::apps::common_menu(cx, win, id, self.name, about);
+    }
+
+    fn close(&mut self, cx: &mut Cx, win: WinId) {
+        if self.picker.as_ref().map(|p| p.0) == Some(win) {
+            self.picker = None;
+            cx.close(win);
+        } else {
+            cx.quit();
+        }
+    }
+
+    fn file_result(&mut self, cx: &mut Cx, tag: &str, path: Option<PathBuf>) {
+        let Some(p) = path else { return };
+        match tag {
+            "wallpaper" => {
+                let v = p.display().to_string();
+                change_settings(cx, |s| s.set("wallpaper", &v));
+            }
+            "menuitem" => {
+                let dir = crate::menubar::menu_items_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if let Some(n) = p.file_name() {
+                    let _ = std::os::unix::fs::symlink(&p, dir.join(n));
+                }
+                self.load_menu_items();
+            }
+            _ => {}
+        }
+        cx.redraw_all();
+    }
+
+    fn text_result(&mut self, cx: &mut Cx, tag: &str, text: Option<String>) {
+        if let (Some(t), "cmd") = (text, tag) {
+            if !t.trim().is_empty() {
+                self.items.push(t.trim().to_string());
+                self.save_startup();
+            }
+        }
+        cx.redraw_all();
+    }
+
+    fn settings_changed(&mut self, cx: &mut Cx) {
+        cx.redraw_all();
+        let _ = Settings::load;
+    }
+}

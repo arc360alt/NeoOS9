@@ -1,0 +1,150 @@
+//! The programs NeoOS 9 ships, how to start them, and power actions.
+
+use neoui::xdg;
+use platinum::{icons, Image};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    App,
+    Accessory,
+    Panel,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Builtin {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub icon: &'static str,
+    pub kind: Kind,
+    pub about: &'static str,
+}
+
+pub const BUILTINS: &[Builtin] = &[
+    Builtin { id: "seeker", name: "Seeker", icon: "neo-logo", kind: Kind::App, about: "Browse your disks, folders and files." },
+    Builtin { id: "scribe", name: "Scribe", icon: "doc-text", kind: Kind::App, about: "A simple text editor." },
+    Builtin { id: "calculator", name: "Calculator", icon: "app-calculator", kind: Kind::Accessory, about: "A desk calculator." },
+    Builtin { id: "notepad", name: "Note Pad", icon: "app-notepad", kind: Kind::Accessory, about: "Jot down notes on numbered pages." },
+    Builtin { id: "stickies", name: "Stickies", icon: "clipping", kind: Kind::Accessory, about: "Sticky notes that stay on your desktop." },
+    Builtin { id: "puzzle", name: "Puzzle", icon: "app-jigsaw", kind: Kind::Accessory, about: "The sliding tile puzzle." },
+    Builtin { id: "keycaps", name: "Key Caps", icon: "app-keytags", kind: Kind::Accessory, about: "See which keys type which characters." },
+    Builtin { id: "clock", name: "Alarm Clock", icon: "cp-datetime", kind: Kind::Accessory, about: "A clock with an alarm." },
+    Builtin { id: "launcher", name: "Launcher", icon: "applications-folder", kind: Kind::Accessory, about: "Big buttons for your favourite applications." },
+    Builtin { id: "sysinfo", name: "System Profiler", icon: "ext-chip", kind: Kind::App, about: "Details about this computer's hardware and software." },
+    Builtin { id: "about", name: "About This Computer", icon: "neo-logo", kind: Kind::App, about: "" },
+    Builtin { id: "panel:appearance", name: "Appearance", icon: "cp-appearance", kind: Kind::Panel, about: "Colours, desktop patterns, sounds and window options." },
+    Builtin { id: "panel:datetime", name: "Date & Time", icon: "cp-datetime", kind: Kind::Panel, about: "The menu bar clock and the time zone." },
+    Builtin { id: "panel:general", name: "General Controls", icon: "cp-general", kind: Kind::Panel, about: "Insertion point, menus and documents." },
+    Builtin { id: "panel:keyboard", name: "Keyboard", icon: "cp-keyboard", kind: Kind::Panel, about: "Key repeat rate and delay." },
+    Builtin { id: "panel:mouse", name: "Mouse", icon: "cp-mouse", kind: Kind::Panel, about: "Tracking speed and double-click speed." },
+    Builtin { id: "panel:monitors", name: "Monitors", icon: "ext-display", kind: Kind::Panel, about: "Resolution and arrangement of displays." },
+    Builtin { id: "panel:sound", name: "Sound", icon: "ext-audio", kind: Kind::Panel, about: "Volume and the alert sound." },
+    Builtin { id: "panel:energy", name: "Energy Saver", icon: "ext-power", kind: Kind::Panel, about: "When the screen goes to sleep." },
+    Builtin { id: "panel:startup", name: "Startup Items", icon: "sf-startup-items", kind: Kind::Panel, about: "Programs to open when you log in." },
+    Builtin { id: "panel:network", name: "Network", icon: "ext-ethernet", kind: Kind::Panel, about: "Network interfaces and addresses." },
+    Builtin { id: "panel:controlstrip", name: "Control Strip", icon: "control-panels", kind: Kind::Panel, about: "The strip of quick settings and the system tray." },
+    Builtin { id: "panel:menu", name: "NeoOS Menu Options", icon: "cp-zacmenu", kind: Kind::Panel, about: "Items in the NeoOS menu." },
+];
+
+pub fn find(id: &str) -> Option<&'static Builtin> {
+    BUILTINS.iter().find(|b| b.id == id)
+}
+
+pub fn icon(b: &Builtin, size: i32) -> Image {
+    icons::icon(b.icon, size).unwrap_or_else(|| icons::icon_or_doc("application", size))
+}
+
+/// Command line for a built-in program.
+pub fn argv(id: &str) -> Vec<String> {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+    match id.strip_prefix("panel:") {
+        Some(p) => vec![exe, "panel".into(), p.into()],
+        None => vec![exe, id.into()],
+    }
+}
+
+pub fn launch(id: &str) {
+    let _ = xdg::spawn(&argv(id), None);
+}
+
+pub fn panels() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().filter(|b| b.kind == Kind::Panel)
+}
+
+pub fn accessories() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().filter(|b| b.kind == Kind::Accessory)
+}
+
+// ---- power -------------------------------------------------------------------
+
+fn try_cmds(cmds: &[&[&str]]) -> Result<(), String> {
+    let mut last = String::from("no power command is available");
+    for c in cmds {
+        if xdg::which(c[0]).is_none() {
+            continue;
+        }
+        match std::process::Command::new(c[0]).args(&c[1..]).stdin(std::process::Stdio::null()).output() {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => last = String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+pub fn shut_down() -> Result<(), String> {
+    try_cmds(&[&["loginctl", "poweroff"], &["systemctl", "poweroff"], &["sudo", "-n", "shutdown", "-h", "now"], &["sudo", "-n", "poweroff"], &["poweroff"]])
+}
+
+pub fn restart() -> Result<(), String> {
+    try_cmds(&[&["loginctl", "reboot"], &["systemctl", "reboot"], &["sudo", "-n", "shutdown", "-r", "now"], &["sudo", "-n", "reboot"], &["reboot"]])
+}
+
+pub fn sleep() -> Result<(), String> {
+    try_cmds(&[&["loginctl", "suspend"], &["systemctl", "suspend"], &["zzz"], &["sudo", "-n", "zzz"]])
+}
+
+/// End the session: ask the window manager to quit.
+pub fn log_out(x: &neoui::X) {
+    // Run shutdown items first.
+    let dir = platinum::theme::config_dir().join("shutdown-items");
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let _ = std::process::Command::new(e.path()).status();
+        }
+    }
+    x.wm_request(x.root, x.atoms._NEOOS9_WM_CMD, [99, 0, 0, 0, 0]);
+}
+
+/// Information about a running application, for the menu bar.
+#[derive(Clone)]
+pub struct AppInfo {
+    pub name: String,
+    pub icon: Option<Image>,
+}
+
+/// Name and icon for a window's application.
+pub fn app_info(x: &neoui::X, win: u32, apps: &[xdg::DesktopEntry]) -> AppInfo {
+    if let Some(name) = x.get_string(win, x.atoms._NEOOS9_APP_NAME) {
+        return AppInfo { name, icon: x.window_icon(win, 16) };
+    }
+    let (inst, class) = x.window_class(win);
+    let lc = class.to_lowercase();
+    let li = inst.to_lowercase();
+    let entry = apps.iter().find(|e| e.startup_wm_class.as_deref().map(|s| s.eq_ignore_ascii_case(&class) || s.eq_ignore_ascii_case(&inst)).unwrap_or(false)).or_else(|| {
+        apps.iter().find(|e| {
+            let id = e.id.trim_end_matches(".desktop").to_lowercase();
+            let last = id.rsplit('.').next().unwrap_or(&id).to_string();
+            id == lc || id == li || last == lc || last == li || e.exec_program().to_lowercase() == li || e.name.to_lowercase() == lc
+        })
+    });
+    let icon = x.window_icon(win, 16).or_else(|| entry.and_then(|e| e.icon_image(16)));
+    let name = entry.map(|e| e.name.clone()).unwrap_or_else(|| {
+        let t = if class.is_empty() { x.window_title(win) } else { class.clone() };
+        let mut c = t.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => "Application".into(),
+        }
+    });
+    AppInfo { name, icon }
+}

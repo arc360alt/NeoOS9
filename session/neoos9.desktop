@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=NeoOS 9
+Comment=A Platinum-style desktop environment
+Exec=neoos9 session
+TryExec=neoos9
+Type=Application
+DesktopNames=NeoOS9

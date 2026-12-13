@@ -1,0 +1,16 @@
+[package]
+name = "neoos9"
+description = "NeoOS 9 desktop environment: window manager, menu bar, Seeker, control panels and applications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neoos9"
+path = "src/main.rs"
+
+[dependencies]
+platinum = { path = "../platinum" }
+neoui = { path = "../neoui" }
+x11rb.workspace = true
+libc.workspace = true

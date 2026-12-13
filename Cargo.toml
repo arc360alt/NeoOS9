@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/platinum", "crates/neoui", "crates/neoos9"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+x11rb = { version = "0.13", features = ["shape", "randr", "allow-unsafe-code", "cursor"] }
+png = "0.17"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 16
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
