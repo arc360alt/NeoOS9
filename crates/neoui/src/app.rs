@@ -342,6 +342,13 @@ impl Cx {
         self.x.flush();
     }
 
+    /// Move a window (logical root coordinates).
+    pub fn move_window(&mut self, win: WinId, x: i32, y: i32) {
+        let s = self.scale;
+        let _ = self.x.conn.configure_window(win, &ConfigureWindowAux::new().x(x * s).y(y * s));
+        self.x.flush();
+    }
+
     /// Bring a window to the front and give it the keyboard.
     pub fn activate(&mut self, win: WinId) {
         let a = self.x.atoms._NET_ACTIVE_WINDOW;
@@ -500,6 +507,16 @@ impl Cx {
     /// A waker for `win`, to redraw it from another thread.
     pub fn waker(&self, win: WinId) -> crate::x::Waker {
         crate::x::Waker::new(win, self.x.atoms._NEOOS9_WAKE)
+    }
+
+    /// A waker for the app itself (no window needed): waking it calls
+    /// `App::tick`. For background programs with no windows open.
+    pub fn app_waker(&self) -> crate::x::Waker {
+        let x = &self.x;
+        let win = x.conn.generate_id().unwrap();
+        let _ = x.conn.create_window(0, win, x.root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new());
+        x.flush();
+        crate::x::Waker::new(win, x.atoms._NEOOS9_WAKE)
     }
 
     pub fn launch_self(&self, args: &[&str]) {
@@ -1063,6 +1080,9 @@ impl<A: App> Runtime<A> {
                 } else if e.type_ == a._NEOOS9_WAKE {
                     if self.wins.contains_key(&e.window) {
                         self.cx.redraws.insert(e.window);
+                    } else {
+                        // An app waker: run tick now.
+                        self.cx.timer = Some(Instant::now());
                     }
                 } else if e.type_ == a._NEOOS9_MENU_CMD {
                     if let Some(w) = self.wins.get(&e.window) {

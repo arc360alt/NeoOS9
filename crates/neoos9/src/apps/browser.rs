@@ -28,9 +28,10 @@ const LOC_H: i32 = 30;
 const TOP: i32 = TB_H + LOC_H + 2;
 const STAT_H: i32 = 18;
 const BTN_W: i32 = 52;
-const HOME: &str = "https://duckduckgo.com/";
+const HOME: &str = "https://search.neokit.org/";
 /// Search engines: name, query prefix, front page.
 const ENGINES: &[(&str, &str, &str)] = &[
+    ("NeoKit Search", "https://search.neokit.org/search?q=", "https://search.neokit.org/"),
     ("DuckDuckGo", "https://duckduckgo.com/?q=", "https://duckduckgo.com/"),
     ("Google", "https://www.google.com/search?q=", "https://www.google.com/"),
     ("Bing", "https://www.bing.com/search?q=", "https://www.bing.com/"),
@@ -368,7 +369,7 @@ fn home_page(cx: &Cx) -> String {
 }
 
 fn set_engine(cx: &Cx) {
-    let n = cx.settings.str_or("browser-search", "DuckDuckGo");
+    let n = cx.settings.str_or("browser-search", "NeoKit Search");
     *ENGINE.lock().unwrap() = ENGINES.iter().position(|e| e.0 == n).unwrap_or(0);
 }
 

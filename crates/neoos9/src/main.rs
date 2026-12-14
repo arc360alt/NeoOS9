@@ -1,7 +1,9 @@
 //! NeoOS 9: one program, many parts. `neoos9 <part> [args]`.
 
 mod admin;
+mod notifyd;
 mod portal;
+mod screenshot;
 mod apps;
 mod catalog;
 mod fsops;
@@ -16,7 +18,7 @@ mod wm;
 
 fn usage() {
     eprintln!(
-        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -37,6 +39,8 @@ fn main() {
         "admin" => admin::run(rest),
         "choose" => portal::choose(rest),
         "portal" => portal::serve(),
+        "notifyd" => notifyd::run(),
+        "screenshot" => screenshot::run(rest),
         "scribe" => apps::scribe::run(rest),
         "calculator" => apps::calculator::run(),
         "notepad" => apps::notepad::run(),

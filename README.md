@@ -110,6 +110,19 @@ It also sets GTK_USE_PORTAL=1 so GTK 3 programs and Firefox use it.
 `neoos9 choose [--save NAME] [--folder] [--multiple] [--filter
 "Name|*.png;*.jpg"]` shows it from scripts and prints the chosen paths.
 
+**Screenshots:** press Super+Shift+S, then drag across part of the screen
+(or click a window to take just that window; Escape cancels). The picture
+is saved as a PNG in Pictures/Screenshots (change the folder in General
+Controls), copied to the clipboard, and a notification lets you open it or
+show its folder. `neoos9 screenshot --full` takes the whole screen.
+
+**Notifications:** the session runs `neoos9 notifyd`, a freedesktop
+notification server, so notifications from any program (notify-send,
+browsers, chat apps…) appear as small Platinum windows in the top-right
+corner, with their action buttons. They go away after a few seconds, but
+not while the pointer is over them. If another notification server is
+already running, NeoOS leaves it alone.
+
 **Open as Administrator:** the admin Seeker is a separate root process
 with its own settings (a copy of yours), so it never leaves root-owned
 files in your home. Anything you open from it also runs as root.

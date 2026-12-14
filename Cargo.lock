@@ -1091,6 +1091,7 @@ dependencies = [
  "libc",
  "neoui",
  "platinum",
+ "png",
  "serde_json",
  "x11rb",
  "zbus",

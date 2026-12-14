@@ -168,7 +168,7 @@ pub fn run() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let mut parts = vec![Part { name: "menubar", child: None, starts: vec![] }, Part { name: "seeker", child: None, starts: vec![] }];
+    let mut parts = vec![Part { name: "menubar", child: None, starts: vec![] }, Part { name: "seeker", child: None, starts: vec![] }, Part { name: "notifyd", child: None, starts: vec![] }];
     for p in parts.iter_mut() {
         p.child = start(p.name);
         p.starts.push(Instant::now());
@@ -187,8 +187,9 @@ pub fn run() {
             };
             if let Some(status) = exited {
                 p.child = None;
-                if status.success() && p.name == "seeker" {
-                    // Seeker quit on purpose (it can't, but be gentle).
+                if status.success() && p.name == "notifyd" {
+                    // Another notification server already runs.
+                    continue;
                 }
                 p.starts.retain(|t| t.elapsed() < Duration::from_secs(60));
                 if p.starts.len() < 5 {

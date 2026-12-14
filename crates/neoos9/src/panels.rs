@@ -30,7 +30,7 @@ enum Kind {
 const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("appearance", Kind::Appearance, 480, 380),
     ("datetime", Kind::DateTime, 420, 330),
-    ("general", Kind::General, 440, 392),
+    ("general", Kind::General, 440, 434),
     ("keyboard", Kind::Keyboard, 380, 250),
     ("mouse", Kind::Mouse, 380, 270),
     ("monitors", Kind::Monitors, 440, 300),
@@ -725,7 +725,7 @@ impl Panel {
         }
         ui.small(206, 250, "The height of the menu bar and its icons.");
         let y = 62;
-        ui.group(Rect::new(12, 216 + y, w - 24, ui.h - 228 - y), "Names & Programs");
+        ui.group(Rect::new(12, 216 + y, w - 24, 80), "Names & Programs");
         ui.small(26, 246 + y, "Startup disk name:");
         let r = ui.text_field(Rect::new(140, 232 + y, w - 166, 22), &mut self.disk_name);
         if r.changed {
@@ -736,6 +736,30 @@ impl Panel {
         if ui.button(Rect::new(w - 146, 262 + y, 120, 20), "Default Apps…") {
             catalog::launch("panel:defaultapps");
         }
+        // Screenshots (Super+Shift+S).
+        let gy = 216 + y + 88;
+        ui.group(Rect::new(12, gy, w - 24, ui.h - gy - 12), "Screenshots");
+        ui.small(26, gy + 30, "Save in:");
+        let dir = crate::screenshot::folder();
+        let home = platinum::theme::home();
+        let shown = match dir.strip_prefix(&home) {
+            Ok(r) => format!("~/{}", r.display()),
+            Err(_) => dir.display().to_string(),
+        };
+        let f = platinum::font::views();
+        let mut t = shown;
+        while f.width(&t) > w - 250 && t.chars().count() > 4 {
+            t = format!("…{}", t.chars().skip(2).collect::<String>());
+        }
+        ui.small(80, gy + 30, &t);
+        if ui.button(Rect::new(w - 158, gy + 16, 66, 20), "Choose…") {
+            let opts = neoui::FileOpts { title: "Choose a Folder for Screenshots".into(), dir: Some(dir.clone()), folder: true, ..Default::default() };
+            ui.cx.ask_files(Some(ui.win), "screenshot-folder", opts);
+        }
+        if ui.button(Rect::new(w - 86, gy + 16, 60, 20), "Default") {
+            change_settings(ui.cx, |s| s.set("screenshot-folder", ""));
+        }
+        ui.small(26, gy + 50, "Press Super+Shift+S, then drag across what you want (or click a window).");
     }
 
     fn keyboard(&mut self, ui: &mut Ui) {
@@ -1311,6 +1335,10 @@ impl App for Panel {
             "wallpaper" => {
                 let v = p.display().to_string();
                 change_settings(cx, |s| s.set("wallpaper", &v));
+            }
+            "screenshot-folder" => {
+                let v = p.display().to_string();
+                change_settings(cx, |s| s.set("screenshot-folder", &v));
             }
             "menuitem" => {
                 let dir = crate::menubar::menu_items_dir();

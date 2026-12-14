@@ -95,6 +95,8 @@ struct Wm {
     tab_keys: Vec<u8>,
     f4_keys: Vec<u8>,
     esc_keys: Vec<u8>,
+    /// S, for Super+Shift+S (the screenshot tool).
+    s_keys: Vec<u8>,
     hidden_classes: Vec<String>,
 }
 
@@ -140,6 +142,7 @@ pub fn run() {
     let tab_keys = km.keycodes_for(0xFF09);
     let f4_keys = km.keycodes_for(0xFFC1);
     let esc_keys = km.keycodes_for(0xFF1B);
+    let s_keys = km.keycodes_for(0x73);
     drop(km);
     let mut wm = Wm {
         x,
@@ -160,6 +163,7 @@ pub fn run() {
         tab_keys,
         f4_keys,
         esc_keys,
+        s_keys,
         hidden_classes: vec![],
     };
     wm.setup_ewmh();
@@ -249,6 +253,10 @@ impl Wm {
             for &k in &self.esc_keys {
                 // Ctrl+Alt+Escape: force quit the frontmost application.
                 let _ = c.grab_key(true, root, ModMask::from(12u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+            }
+            for &k in &self.s_keys {
+                // Super+Shift+S: take a screenshot.
+                let _ = c.grab_key(true, root, ModMask::from(0x41u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
             }
         }
     }
@@ -1650,6 +1658,12 @@ impl Wm {
     }
 
     fn key_press(&mut self, e: KeyPressEvent) {
+        let st = u16::from(e.state);
+        if self.s_keys.contains(&e.detail) && st & 0x41 == 0x41 {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+            let _ = neoui::xdg::spawn(&[exe, "screenshot".into()], None);
+            return;
+        }
         let ke = self.x.keymap.borrow().translate(e.detail, u16::from(e.state));
         let m = ke.mods;
         match ke.key {
@@ -1802,6 +1816,7 @@ impl Wm {
                     self.tab_keys = km.keycodes_for(0xFF09);
                     self.f4_keys = km.keycodes_for(0xFFC1);
                     self.esc_keys = km.keycodes_for(0xFF1B);
+                    self.s_keys = km.keycodes_for(0x73);
                     drop(km);
                     self.grab_keys();
                 }
