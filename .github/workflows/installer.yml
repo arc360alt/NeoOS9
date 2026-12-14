@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - "installer/**"
+  # The "Run workflow" button on the Actions tab.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -21,6 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxcb1-dev pkg-config
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -46,6 +51,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHORT: ${{ steps.pkg.outputs.short }}
         run: |
+          # Run again for the same commit: just replace the files.
+          if gh release view "installer-$SHORT" >/dev/null 2>&1; then
+            gh release upload "installer-$SHORT" --clobber \
+              dist/neoos9-installer-linux-x86_64 \
+              "dist/neoos9-installer-$SHORT-linux-x86_64.tar.gz"
+            exit 0
+          fi
           gh release create "installer-$SHORT" \
             --target "$GITHUB_SHA" \
             --title "NeoOS 9 Installer $SHORT" \
