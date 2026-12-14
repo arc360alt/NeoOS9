@@ -1003,7 +1003,13 @@ impl<A: App> Runtime<A> {
                 }
                 w.state.caret_on = true;
                 w.state.caret_since = now;
-                self.frame(e.event);
+                if (4..=7).contains(&e.detail) {
+                    // Wheel/trackpad scrolling comes in bursts: add them
+                    // up and draw once after the queued events.
+                    self.cx.redraws.insert(e.event);
+                } else {
+                    self.frame(e.event);
+                }
             }
             Event::ButtonRelease(e) => {
                 let (mx, my) = (e.event_x as i32 / scale, e.event_y as i32 / scale);

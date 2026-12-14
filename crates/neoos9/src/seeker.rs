@@ -1330,6 +1330,8 @@ impl Seeker {
                 self.refresh_all();
             }
             "s.refresh" => {
+                // Newly installed apps (and their icons) show up.
+                xdg::reload_icons();
                 self.apps.clear();
                 let _ = self.apps();
                 self.refresh_all();
@@ -1421,6 +1423,7 @@ impl Seeker {
                     MenuItem::new("s.sort_size", "by Size").checked(f.sort == Sort::Size),
                     MenuItem::new("s.sort_kind", "by Kind").checked(f.sort == Sort::Kind),
                 ]),
+                MenuItem::new("s.refresh", "Refresh"),
                 MenuItem::sep(),
                 MenuItem::new("s.terminal_here", "Open Terminal Here").enabled(f.loc.dir().is_some()),
             ];

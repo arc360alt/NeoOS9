@@ -391,9 +391,7 @@ fn notify_ready(msg: &str) -> Option<std::thread::JoinHandle<()>> {
                 if let Ok((i, key)) = m.body().deserialize::<(u32, String)>() {
                     if i == id {
                         if key == "logout" {
-                            if let Ok(x) = neoui::X::connect() {
-                                crate::catalog::log_out(&x);
-                            }
+                            log_out_now();
                         }
                         break;
                     }
@@ -407,6 +405,26 @@ fn notify_ready(msg: &str) -> Option<std::thread::JoinHandle<()>> {
             }
         }
     }))
+}
+
+/// "Log Out Now": ask the NeoOS window manager to end the session; if the
+/// desktop is still there a few seconds later (another window manager, or
+/// the request got lost), end the login session through logind instead.
+fn log_out_now() {
+    let wm_running = || crate::session::running_parts().iter().any(|p| p.1 == "wm");
+    if wm_running() {
+        if let Ok(x) = neoui::X::connect() {
+            crate::catalog::log_out(&x);
+        }
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            if !wm_running() {
+                return;
+            }
+        }
+    }
+    let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "self".into());
+    let _ = Command::new("loginctl").args(["terminate-session", &id]).stdin(Stdio::null()).status();
 }
 
 /// `neoos9 update`: check and build now.

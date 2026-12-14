@@ -681,9 +681,31 @@ fn icon_themes() -> Vec<String> {
     v
 }
 
+static ICON_INDEX: Mutex<Option<&'static IconIndex>> = Mutex::new(None);
+static ICON_CACHE: OnceLock<Mutex<HashMap<(String, i32), Option<Image>>>> = OnceLock::new();
+
+/// Forget the icon index and cache, so newly installed icons are found
+/// (Seeker's Refresh). The old index is small and kept (leaked) since
+/// references to it may still be in use.
+pub fn reload_icons() {
+    *ICON_INDEX.lock().unwrap() = None;
+    if let Some(c) = ICON_CACHE.get() {
+        c.lock().unwrap().clear();
+    }
+}
+
 fn index() -> &'static IconIndex {
-    static IDX: OnceLock<IconIndex> = OnceLock::new();
-    IDX.get_or_init(|| {
+    let mut g = ICON_INDEX.lock().unwrap();
+    if let Some(i) = *g {
+        return i;
+    }
+    let i: &'static IconIndex = Box::leak(Box::new(build_index()));
+    *g = Some(i);
+    i
+}
+
+fn build_index() -> IconIndex {
+    {
         let mut map: HashMap<String, Vec<(i32, PathBuf)>> = HashMap::new();
         let mut bases = vec![platinum::theme::home().join(".icons")];
         bases.extend(data_dirs().into_iter().map(|d| d.join("icons")));
@@ -768,7 +790,7 @@ fn index() -> &'static IconIndex {
             }
         }
         IconIndex { map }
-    })
+    }
 }
 
 /// Load a PNG or SVG file at the requested size.
@@ -819,8 +841,7 @@ pub fn find_icon(name: &str, size: i32) -> Option<Image> {
     if name.is_empty() {
         return None;
     }
-    static CACHE: OnceLock<Mutex<HashMap<(String, i32), Option<Image>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (name.to_string(), size);
     if let Some(v) = cache.lock().unwrap().get(&key) {
         return v.clone();

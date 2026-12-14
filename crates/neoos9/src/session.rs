@@ -263,7 +263,7 @@ pub fn run() {
 }
 
 /// Our running NeoOS parts on this display: (pid, part).
-fn running_parts() -> Vec<(i32, String)> {
+pub(crate) fn running_parts() -> Vec<(i32, String)> {
     let me = std::process::id() as i32;
     let display = std::env::var("DISPLAY").unwrap_or_default();
     let uid = unsafe { libc::getuid() };
