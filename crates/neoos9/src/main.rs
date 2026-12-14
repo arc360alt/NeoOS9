@@ -1,6 +1,12 @@
 //! NeoOS 9: one program, many parts. `neoos9 <part> [args]`.
 
 mod admin;
+mod bluetooth;
+mod network;
+mod printing;
+mod extensions;
+mod servers;
+mod keyboard;
 mod notifyd;
 mod portal;
 mod login;
@@ -50,6 +56,10 @@ fn main() {
         "power" => catalog::power_main(rest),
         "update" => updater::update_now(rest),
         "login-theme" => login::run(rest),
+        "export-art" => login::export_art(rest),
+        "print" => printing::run_dialog(rest),
+        "splash" => extensions::run_splash(),
+        "connect" => servers::run(rest),
         "osd" => osd::run(rest),
         "restart-desktop" => session::restart_desktop(),
         "updater" => updater::run_daemon(),

@@ -32,9 +32,9 @@ const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("appearance", Kind::Appearance, 480, 380),
     ("datetime", Kind::DateTime, 420, 330),
     ("general", Kind::General, 440, 434),
-    ("keyboard", Kind::Keyboard, 380, 250),
+    ("keyboard", Kind::Keyboard, 380, 330),
     ("mouse", Kind::Mouse, 380, 270),
-    ("monitors", Kind::Monitors, 440, 300),
+    ("monitors", Kind::Monitors, 440, 340),
     ("sound", Kind::Sound, 420, 462),
     ("energy", Kind::Energy, 400, 220),
     ("startup", Kind::Startup, 460, 380),
@@ -73,6 +73,7 @@ pub struct Panel {
     // General
     disk_name: TextBuf,
     term_shell: TextBuf,
+    layouts: TextBuf,
     // Mouse
     dbl_flash: Option<std::time::Instant>,
     // Monitors
@@ -106,6 +107,13 @@ pub struct Panel {
 
 pub fn run(args: Vec<String>) {
     let which = args.first().cloned().unwrap_or_default();
+    match which.as_str() {
+        "bluetooth" => return crate::bluetooth::run(),
+        "network" => return crate::network::run(args[1..].to_vec()),
+        "printers" => return crate::printing::run_panel(),
+        "extensions" => return crate::extensions::run(),
+        _ => {}
+    }
     let Some(&(id, kind, w, h)) = KINDS.iter().find(|k| k.0 == which) else {
         eprintln!("usage: neoos9 panel <{}>", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join("|"));
         std::process::exit(2);
@@ -133,6 +141,7 @@ pub fn run(args: Vec<String>) {
             time_field: TextBuf::new(""),
             disk_name: TextBuf::new(s.str_or("disk-name", "NeoOS HD")),
             term_shell: TextBuf::new(s.str_or("terminal-shell", "")),
+            layouts: TextBuf::new(s.str_or("keyboard-layouts", "")),
             dbl_flash: None,
             outputs: vec![],
             tear_free: None,
@@ -277,6 +286,14 @@ fn autostart_entries() -> Vec<(PathBuf, String, bool)> {
     let mut v: Vec<_> = seen.into_values().collect();
     v.sort_by_key(|e| e.1.to_lowercase());
     v
+}
+
+pub(crate) fn autostart_list() -> Vec<(PathBuf, String, bool)> {
+    autostart_entries()
+}
+
+pub(crate) fn set_autostart_pub(user_file: &Path, enabled: bool) {
+    set_autostart(user_file, enabled)
 }
 
 fn set_autostart(user_file: &Path, enabled: bool) {
@@ -632,8 +649,15 @@ impl Panel {
                 }
                 let shown = platinum::Scale(steps[sc as usize]).label();
                 ui.label_bold(px + 110 + sw + 12, y + 14, &shown);
+                // How long the startup screen shows (1–15 seconds).
+                ui.label(px, y + 44, "Startup screen:");
+                let mut secs = crate::extensions::splash_secs(&s) as i32 - 1;
+                if ui.slider(px + 110, y + 32, sw, 15, &mut secs) {
+                    change_settings(ui.cx, |s| s.set("splash-seconds", secs + 1));
+                }
+                ui.label_bold(px + 110 + sw + 12, y + 44, &format!("{} sec", secs + 1));
                 if !self.status.is_empty() {
-                    ui.small(px, y + 40, &self.status);
+                    ui.small(px, y + 70, &self.status);
                 }
             }
         }
@@ -810,6 +834,21 @@ impl Panel {
         }
         ui.small(16, 230, "Try it:");
         ui.text_field(Rect::new(60, 216, w - 76, 22), &mut self.time_field);
+        ui.group(Rect::new(12, 246, w - 24, 74), "Keyboard Layouts");
+        ui.small(26, 268, "Layout codes, separated by commas (us, de, fr…):");
+        let r = ui.text_field(Rect::new(26, 276, w - 130, 22), &mut self.layouts);
+        if ui.button(Rect::new(w - 96, 277, 70, 20), "Set") || r.enter {
+            let v: Vec<String> = self.layouts.text.split(',').map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
+            let joined = v.join(",");
+            self.layouts.set(&joined.replace(',', ", "));
+            change_settings(ui.cx, |s| s.set("keyboard-layouts", &joined));
+            if let Some(first) = v.first() {
+                if !v.contains(&crate::keyboard::current()) {
+                    crate::keyboard::set(first);
+                }
+            }
+        }
+        ui.small(26, 312, "With two or more, a Keyboard menu appears in the menu bar.");
     }
 
     fn mouse(&mut self, ui: &mut Ui) {
@@ -919,9 +958,30 @@ impl Panel {
             }
             None => ui.small(16, 214, "Tear-free drawing isn't available with this display driver."),
         }
+        // Other displays: where they sit next to the main one.
+        let o = &self.outputs[self.out_sel];
+        let main = self.outputs.iter().find(|x| x.primary && x.connected).or_else(|| self.outputs.iter().find(|x| x.connected)).map(|x| x.name.clone());
+        if let Some(main) = main.filter(|m| *m != o.name && o.connected) {
+            ui.label(16, 248, "Position:");
+            let opts = ARRANGE.iter().map(|a| a.1).collect::<Vec<_>>();
+            let cur = arrangement(&ui.cx.settings, &o.name);
+            let mut k = ARRANGE.iter().position(|a| a.0 == cur).unwrap_or(0);
+            if ui.popup_str(Rect::new(110, 234, 200, 20), &opts, &mut k) {
+                let name = o.name.clone();
+                match arrange(&name, &main, ARRANGE[k].0) {
+                    Ok(()) => {
+                        let v = set_arrangement(&ui.cx.settings, &name, ARRANGE[k].0);
+                        change_settings(ui.cx, |s| s.set("monitor-arrange", &v));
+                        self.status = "The displays were rearranged.".into();
+                    }
+                    Err(e) => self.status = format!("The displays could not be arranged: {e}"),
+                }
+                self.outputs = parse_xrandr();
+            }
+        }
         let lines = font::views().wrap(&self.status, w - 32);
         for (i, l) in lines.iter().enumerate().take(3) {
-            ui.small(16, 236 + i as i32 * 13, l);
+            ui.small(16, 276 + i as i32 * 13, l);
         }
         ui.small(16, ui.h - 12, "Interface size is in Appearance ▸ Options.");
     }
@@ -1450,4 +1510,38 @@ impl App for Panel {
         cx.redraw_all();
         let _ = Settings::load;
     }
+}
+
+/// Where another display sits relative to the main one: (setting, label).
+pub const ARRANGE: &[(&str, &str)] = &[
+    ("right", "Right of the Main Display"),
+    ("left", "Left of the Main Display"),
+    ("above", "Above the Main Display"),
+    ("below", "Below the Main Display"),
+    ("mirror", "Same as the Main Display"),
+    ("off", "Off"),
+];
+
+/// The saved arrangement for an output ("monitor-arrange" = "OUT:how,…").
+pub fn arrangement(s: &Settings, out: &str) -> String {
+    s.str_or("monitor-arrange", "").split(',').find_map(|p| p.split_once(':').filter(|(o, _)| *o == out).map(|(_, a)| a.to_string())).unwrap_or_else(|| "right".into())
+}
+
+fn set_arrangement(s: &Settings, out: &str, how: &str) -> String {
+    let mut v: Vec<String> = s.str_or("monitor-arrange", "").split(',').filter(|p| !p.is_empty() && !p.starts_with(&format!("{out}:"))).map(String::from).collect();
+    v.push(format!("{out}:{how}"));
+    v.join(",")
+}
+
+/// Place display `out` relative to `main` with xrandr.
+pub fn arrange(out: &str, main: &str, how: &str) -> Result<(), String> {
+    let rel = match how {
+        "left" => "--left-of",
+        "above" => "--above",
+        "below" => "--below",
+        "mirror" => "--same-as",
+        "off" => return run_cmd("xrandr", &["--output", out, "--off"]),
+        _ => "--right-of",
+    };
+    run_cmd("xrandr", &["--output", out, "--auto", rel, main])
 }

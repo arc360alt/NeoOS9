@@ -85,12 +85,16 @@ impl App for NotePad {
         edit.items.push(MenuItem::sep());
         edit.items.push(MenuItem::new("np.next", "Next Page").key("]"));
         edit.items.push(MenuItem::new("np.prev", "Previous Page").key("["));
-        vec![super::file_menu_close_quit(), edit, super::help_menu("Note Pad")]
+        let mut file = super::file_menu_close_quit();
+        file.items.insert(0, MenuItem::new("np.print", "Print Page…").key("P"));
+        file.items.insert(1, MenuItem::sep());
+        vec![file, edit, super::help_menu("Note Pad")]
     }
 
     fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
         match id {
             "np.next" => self.turn(1),
+            "np.print" => crate::printing::print_text(&format!("Note Pad, page {}", self.page + 1), &self.pages[self.page].text),
             "np.prev" => self.turn(-1),
             "app.quit" | "file.close" => {
                 self.save();

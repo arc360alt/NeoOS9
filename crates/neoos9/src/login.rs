@@ -89,7 +89,7 @@ pub fn write_theme(dir: &Path) -> std::io::Result<()> {
     let small = font::views();
 
     // The desktop and the menu bar.
-    save(&image_canvas(&platinum::theme::pattern("neo-blue")), &dir.join("pattern.png"))?;
+    save(&image_canvas(&platinum::theme::pattern("neo-emboss")), &dir.join("pattern.png"))?;
     let bar_h = platinum::menu::BAR_H;
     let mut bar = Canvas::new(64, bar_h);
     bar.clear(gray(0xD));
@@ -390,3 +390,35 @@ Rectangle {
     }
 }
 "##;
+
+/// `neoos9 export-art DIR`: the logo, the desktop pattern and some icons as
+/// PNGs (for the website).
+pub fn export_art(args: Vec<String>) {
+    let Some(dir) = args.first().map(std::path::PathBuf::from) else {
+        eprintln!("usage: neoos9 export-art DIR");
+        std::process::exit(2);
+    };
+    let go = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        for size in [16, 32, 64, 128] {
+            save(&image_canvas(&platinum::icons::logo(size)), &dir.join(format!("logo-{size}.png")))?;
+        }
+        save(&image_canvas(&platinum::theme::pattern("neo-emboss")), &dir.join("pattern.png"))?;
+        for name in [
+            "app-calculator", "app-media", "app-terminal", "app-notepad", "app-jigsaw", "app-keytags", "cp-datetime", "cp-keychain",
+            "cp-users", "cp-appearance", "applications-folder", "control-panels",
+            "folder", "home-folder", "trash-empty", "system-folder", "channel-internet", "internet-location", "doc-text",
+            "sf-favorites", "clipping", "doc-image", "doc-audio",
+        ] {
+            match platinum::icons::icon(name, 32) {
+                Some(i) => save(&image_canvas(&i), &dir.join(format!("{name}.png")))?,
+                None => eprintln!("no icon {name}"),
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = go() {
+        eprintln!("export-art: {e}");
+        std::process::exit(1);
+    }
+}

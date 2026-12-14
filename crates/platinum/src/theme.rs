@@ -77,6 +77,7 @@ pub fn accent_by_id(id: &str) -> Accent {
 /// Built-in patterns: (id, display name).
 pub const PATTERNS: &[(&str, &str)] = &[
     ("neo-blue", "NeoOS Blue"),
+    ("neo-emboss", "NeoOS Planets"),
     ("ocean-ripple", "Ocean Ripple"),
     ("lavender-weave", "Lavender Weave"),
     ("grape-tiles", "Grape Tiles"),
@@ -136,6 +137,7 @@ pub fn pattern(id: &str) -> Image {
             let b = rgb(0x6F, 0x6F, 0xD6);
             bits8([0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00], b, a)
         }
+        "neo-emboss" => emboss_tile(),
         "teal-grid" => bits8([0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80], rgb(0x22, 0x88, 0x88), rgb(0x33, 0x99, 0x99)),
         "bondi-stripes" => {
             let mut img = Image::new(8, 8);
@@ -161,6 +163,68 @@ pub fn pattern(id: &str) -> Image {
             Image::load_png(&p).unwrap_or_else(|| pattern("neo-blue"))
         }
     }
+}
+
+/// The NeoOS planet as line art pressed into a blue-violet desktop, one per
+/// tile, tilted.
+fn emboss_tile() -> Image {
+    const TW: usize = 120;
+    const TH: usize = 112;
+    let base = (98.0f32, 100.0f32, 155.0f32);
+    let size = 76.0f32;
+    let turn: f32 = -0.21;
+    let (cr, sr) = (turn.cos(), turn.sin());
+    let tilt: f32 = -0.38;
+    let (ct, st) = (tilt.cos(), tilt.sin());
+    // Which part of the logo a point (in pixels) falls on: 0 nothing,
+    // 1 planet, 2 ring (front of the ring over the planet over its back).
+    let part = |x: f32, y: f32| -> u8 {
+        let (dx, dy) = ((x - TW as f32 / 2.0) / size, (y - TH as f32 / 2.0) / size);
+        let (u, v) = (dx * cr + dy * sr, -dx * sr + dy * cr);
+        let (rx, ry) = (u * ct + v * st, -u * st + v * ct);
+        let band = (rx / 0.49).powi(2) + (ry / 0.17).powi(2) <= 1.0 && (rx / 0.36).powi(2) + (ry / 0.10).powi(2) >= 1.0;
+        let planet = u * u + v * v <= 0.30 * 0.30;
+        if band && ry > 0.0 {
+            2
+        } else if planet {
+            1
+        } else if band {
+            2
+        } else {
+            0
+        }
+    };
+    // Line strength at a pixel: how much of it lies on an outline.
+    const N: usize = 4;
+    let mut line = vec![0f32; TW * TH];
+    for y in 0..TH {
+        for x in 0..TW {
+            let mut hits = 0;
+            for j in 0..N {
+                for i in 0..N {
+                    let (px, py) = (x as f32 + (i as f32 + 0.5) / N as f32, y as f32 + (j as f32 + 0.5) / N as f32);
+                    let a = part(px, py);
+                    if a != part(px + 1.1, py) || a != part(px, py + 1.1) {
+                        hits += 1;
+                    }
+                }
+            }
+            line[y * TW + x] = hits as f32 / (N * N) as f32;
+        }
+    }
+    let at = |x: i32, y: i32| line[(y.rem_euclid(TH as i32) as usize) * TW + x.rem_euclid(TW as i32) as usize];
+    let mut img = Image::new(TW as i32, TH as i32);
+    for y in 0..TH as i32 {
+        for x in 0..TW as i32 {
+            // Shadow on the line, light just below and right of it.
+            let dark = (at(x, y) * 0.8 + (at(x - 1, y) + at(x, y - 1)) * 0.15).min(1.0);
+            let light = ((at(x - 1, y - 1) + at(x - 2, y - 1) * 0.5 + at(x - 1, y - 2) * 0.5) * 0.7 - dark).clamp(0.0, 1.0);
+            let k = 1.0 - 0.16 * dark;
+            let ch = |b: f32, hi: f32| (b * k + (hi - b) * 0.30 * light).round().clamp(0.0, 255.0) as u8;
+            img.px[y as usize * TW + x as usize] = rgb(ch(base.0, 175.0), ch(base.1, 178.0), ch(base.2, 225.0));
+        }
+    }
+    img
 }
 
 /// All pattern ids: built-ins then the user's own.
@@ -282,7 +346,7 @@ impl Settings {
         self.get("highlight").and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok()).map(rgb_hex).unwrap_or(rgb(0xCC, 0xCC, 0xFF))
     }
     pub fn pattern_id(&self) -> &str {
-        self.str_or("pattern", "neo-blue")
+        self.str_or("pattern", "neo-emboss")
     }
     pub fn wallpaper(&self) -> Option<PathBuf> {
         self.get("wallpaper").filter(|s| !s.is_empty()).map(PathBuf::from)

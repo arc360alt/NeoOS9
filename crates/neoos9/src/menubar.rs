@@ -50,6 +50,10 @@ struct MenuBar {
     bar: BarDims,
     /// When the clock next changes.
     clock_due: Instant,
+    /// The keyboard layout shown in the Keyboard menu.
+    kbd: String,
+    /// The torn-off Application Switcher palette.
+    switcher: Option<WinId>,
 }
 
 /// An SNI icon at `size` pixels.
@@ -64,10 +68,11 @@ const BAR_PIXEL: u32 = 0xDDDDDD;
 
 pub fn run() {
     neoui::run("Menu Bar", "NeoOS9-MenuBar", None, |cx| {
-        let (sw, _) = cx.x.screen_size();
-        let w = sw / cx.scale;
+        // On the main display.
+        let m = cx.x.primary_monitor();
+        let w = m.w / cx.scale;
         let bar = pmenu::bar_dims_for(&cx.settings);
-        let win = cx.open_window(WindowSpec::new("Menu Bar", w, bar.h).kind(WinKind::Dock).at(0, 0).fixed());
+        let win = cx.open_window(WindowSpec::new("Menu Bar", w, bar.h).kind(WinKind::Dock).at(m.x / cx.scale, m.y / cx.scale).fixed());
         let root = cx.x.root;
         let _ = cx.x.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
         // Warm the icon cache in the background.
@@ -97,6 +102,8 @@ pub fn run() {
             tray_atom: 0,
             bar,
             clock_due: Instant::now(),
+            kbd: if crate::keyboard::enabled(&cx.settings) { crate::keyboard::current() } else { String::new() },
+            switcher: None,
         };
         mb.tray = Tray::start(&cx.x, win, bar.icon * cx.scale, BAR_PIXEL);
         // DBus tray items: the worker pokes us through X when they change.
@@ -197,13 +204,19 @@ impl MenuBar {
 
     /// Fit the window and its strut to the screen width and the bar's size.
     fn resize_bar(&mut self, cx: &mut Cx) {
+        let m = cx.x.primary_monitor();
+        let s = cx.scale;
+        self.w = m.w / s;
         let (w, h) = (self.w, self.bar.h);
         cx.resize(self.win, w, h);
-        let s = cx.scale;
+        cx.move_window(self.win, m.x / s, m.y / s);
         let a = cx.x.atoms;
-        let (h, w) = ((h * s) as u32, (w * s) as u32);
+        // The strut counts from the top of the whole screen, over the main
+        // display's columns only.
+        let (h, w) = ((m.y + h * s) as u32, (w * s) as u32);
+        let x0 = m.x.max(0) as u32;
         cx.x.set_cardinals(self.win, a._NET_WM_STRUT, &[0, 0, h, 0]);
-        cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, h, 0, 0, 0, 0, 0, 0, w, 0, 0]);
+        cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, h, 0, 0, 0, 0, 0, x0, x0 + w - 1, 0, 0]);
         cx.x.flush();
         cx.redraw(self.win);
     }
@@ -418,6 +431,7 @@ impl MenuBar {
         if !recent.is_empty() {
             items.push(MenuItem::new("", "Recent Applications").icon(icons::icon("sf-favorites", 16)).sub(recent));
         }
+        items.push(MenuItem::new("", "Recent Servers").icon(icons::icon("network-disk", 16)).sub(crate::servers::menu_items()));
         items.push(MenuItem::sep());
         for b in catalog::accessories() {
             items.push(MenuItem::new(&format!("mb.builtin:{}", b.id), b.name).icon(Some(catalog::icon(b, 16))));
@@ -472,6 +486,7 @@ impl MenuBar {
             MenuItem::new("mb.hide", &format!("Hide {}", self.info.name)).key("H").enabled(self.active != 0 && !self.active_desktop),
             MenuItem::new("mb.hide_others", "Hide Others"),
             MenuItem::new("mb.show_all", "Show All").enabled(!hidden.is_empty()),
+            MenuItem::new("mb.switcher", "Show Application Switcher"),
             MenuItem::sep(),
         ];
         let mut targets = vec![];
@@ -525,7 +540,7 @@ impl MenuBar {
         for m in self.app_menus() {
             let iw = f.ink_width(&m.title).max(4);
             let x1 = ink + iw - 1 + pad;
-            if x1 > clock_r.x - pad {
+            if x1 > clock_r.x - pad - self.kbd_w(cx) {
                 break;
             }
             titles.push(Title { x0: ink - pad, x1, ink_x: ink, label: m.title.clone(), icon: None });
@@ -536,13 +551,81 @@ impl MenuBar {
         (titles, clock_r, app_r)
     }
 
+    fn kbd_w(&self, cx: &Cx) -> i32 {
+        if crate::keyboard::enabled(&cx.settings) { crate::keyboard::FLAG_W + 14 } else { 0 }
+    }
+
+    /// The Keyboard menu's place, left of the clock.
+    fn kbd_rect(&self, cx: &Cx) -> Option<Rect> {
+        let kw = self.kbd_w(cx);
+        (kw > 0).then(|| {
+            let (_, clock_r, _) = self.layout(cx);
+            Rect::new(clock_r.x - kw, 0, kw, self.bar.h)
+        })
+    }
+
+    /// Open the Application Switcher palette near (x, y) (logical).
+    fn open_switcher(&mut self, cx: &mut Cx, x: i32, y: i32) {
+        if let Some(w) = self.switcher {
+            cx.x.wm_request(w, cx.x.atoms._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+            cx.x.flush();
+            return;
+        }
+        let n = self.application_menu(cx).1.len().max(1) as i32;
+        let w = cx.open_window(WindowSpec::new("Applications", 180, n * 20 + 6).kind(WinKind::Panel).fixed().at(x, y));
+        self.switcher = Some(w);
+    }
+
+    fn switcher_ui(&mut self, ui: &mut Ui) {
+        let (items, targets) = self.application_menu(ui.cx);
+        let apps: Vec<(MenuItem, u32)> = items.into_iter().filter(|i| i.id.starts_with("mb.activate:")).zip(targets).collect();
+        let want_h = apps.len().max(1) as i32 * 20 + 6;
+        if want_h != ui.h {
+            let w = ui.win;
+            ui.cx.resize(w, ui.w, want_h);
+        }
+        ui.c.fill(Rect::new(0, 0, ui.w, ui.h), WHITE);
+        let ac = ui.accent();
+        let f = self.bar.font();
+        for (k, (it, target)) in apps.iter().enumerate() {
+            let r = Rect::new(3, 3 + k as i32 * 20, ui.w - 6, 20);
+            let hover = ui.hover(r);
+            if it.checked || hover {
+                ui.c.fill(r, if it.checked { ac.light } else { platinum::gray(0xE) });
+            }
+            if let Some(i) = &it.icon {
+                ui.c.image(i, r.x + 4, r.y + 2);
+            }
+            f.draw(ui.c, r.x + 26, r.y + 15, &f.truncate(&it.label, r.w - 30), BLACK);
+            if ui.clicked(r, k as u64) {
+                let x = &ui.cx.x;
+                x.wm_request(*target, x.atoms._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+                x.flush();
+            }
+        }
+        ui.want_motion();
+        ui.frame_in(1500);
+    }
+
     fn paint(&self, c: &mut Canvas, cx: &Cx) {
         let b = self.bar;
         let f = b.font();
         let (base, iy) = (b.baseline(), (b.h - b.icon) / 2);
         pmenu::paint_bar_h(c, self.w, b.h);
-        let (titles, clock_r, _) = self.layout(cx);
+        let (titles, clock_r, app_r) = self.layout(cx);
         let accent = cx.accent;
+        // The divider before the Application menu: an etched line and a
+        // column of dots.
+        let gx = app_r.x - 7;
+        c.vline(gx, 1, b.h - 3, WHITE);
+        c.vline(gx + 5, 1, b.h - 3, platinum::gray(0xA));
+        c.vline(gx + 6, 1, b.h - 3, WHITE);
+        let mut y = 4;
+        while y + 1 < b.h - 4 {
+            c.put(gx + 2, y, platinum::gray(8));
+            c.put(gx + 3, y + 1, WHITE);
+            y += 3;
+        }
         let n = titles.len();
         for (i, t) in titles.iter().enumerate() {
             let open = self.open == Some(i);
@@ -567,6 +650,11 @@ impl MenuBar {
         for (it, &(x, y)) in self.sni_items().iter().zip(&slots[nx..]) {
             if let Some(img) = sni_icon(it, b.icon) {
                 c.image(&img, x, y);
+            }
+        }
+        if let Some(kr) = self.kbd_rect(cx) {
+            if !self.kbd.is_empty() {
+                c.image(&crate::keyboard::flag(&self.kbd), kr.x + 7, (b.h - crate::keyboard::FLAG_H) / 2);
             }
         }
         let tm = local_tm();
@@ -673,6 +761,15 @@ impl MenuBar {
             catalog::launch(rest);
             return;
         }
+        if id == "mb.switcher" {
+            let w = self.w;
+            self.open_switcher(cx, w - 200, self.bar.h + 10);
+            return;
+        }
+        if let Some(url) = id.strip_prefix("mb.server:") {
+            crate::servers::open(Some(url));
+            return;
+        }
         if let Some(rest) = id.strip_prefix("mb.item:") {
             open_item(&PathBuf::from(rest));
             return;
@@ -768,6 +865,10 @@ pub fn open_item(p: &std::path::Path) {
 
 impl App for MenuBar {
     fn ui(&mut self, ui: &mut Ui) {
+        if self.switcher == Some(ui.win) {
+            self.switcher_ui(ui);
+            return;
+        }
         if self.strip.as_ref().map(|s| s.win) == Some(ui.win) {
             self.strip_ui(ui);
             return;
@@ -787,8 +888,36 @@ impl App for MenuBar {
         if ui.pressed() {
             let (mx, my) = ui.mouse();
             if my < self.bar.h {
-                let (titles, clock_r, _) = self.layout(ui.cx);
-                if let Some(i) = titles.iter().position(|t| mx >= t.x0 && mx <= t.x1) {
+                let (titles, clock_r, app_r) = self.layout(ui.cx);
+                let kbd = self.kbd_rect(ui.cx);
+                if let Some(kr) = kbd.filter(|k| k.contains(mx, my)) {
+                    ui.cancel_press();
+                    let items = crate::keyboard::menu_items(&ui.cx.settings);
+                    let (rx, _) = ui.to_root(kr.x, 0);
+                    let ry = self.bar.h * ui.cx.scale;
+                    match ui.popup_menu_at(&items, rx, ry).as_deref() {
+                        Some(id) if id.starts_with("mb.kbd:") => {
+                            let l = id["mb.kbd:".len()..].to_string();
+                            crate::keyboard::set(&l);
+                            crate::apps::change_settings(ui.cx, |s| s.set("keyboard-layout", &l));
+                            self.kbd = l;
+                        }
+                        Some(id) => {
+                            if let Some(b) = id.strip_prefix("mb.builtin:") {
+                                catalog::launch(b);
+                            }
+                        }
+                        None => {}
+                    }
+                    ui.changed();
+                } else if mx >= app_r.x - 9 && mx < app_r.x {
+                    // Tearing off the Application menu (the dotted grip).
+                    ui.cancel_press();
+                    let (rx, ry) = ui.root_mouse();
+                    let s = ui.cx.scale;
+                    let cx = &mut *ui.cx;
+                    self.open_switcher(cx, rx / s - 150, ry / s + 10);
+                } else if let Some(i) = titles.iter().position(|t| mx >= t.x0 && mx <= t.x1) {
                     ui.cancel_press();
                     self.track_from(ui.cx, i);
                     self.paint(ui.c, ui.cx);
@@ -863,11 +992,8 @@ impl App for MenuBar {
                 false
             }
             Event::ConfigureNotify(e) if e.window == cx.x.root => {
-                let w = e.width as i32 / cx.scale;
-                if w != self.w {
-                    self.w = w;
-                    self.resize_bar(cx);
-                }
+                // Displays added, removed or rearranged: follow the main one.
+                self.resize_bar(cx);
                 if let Some(st) = &mut self.strip {
                     st.screen_changed();
                     cx.redraw(st.win);
@@ -883,6 +1009,7 @@ impl App for MenuBar {
     }
 
     fn settings_changed(&mut self, cx: &mut Cx) {
+        self.kbd = if crate::keyboard::enabled(&cx.settings) { crate::keyboard::current() } else { String::new() };
         self.clock_due = Instant::now();
         cx.set_timer(10);
         let bar = pmenu::bar_dims_for(&cx.settings);
@@ -892,6 +1019,13 @@ impl App for MenuBar {
             self.resize_bar(cx);
         }
         self.apply_strip(cx);
+    }
+
+    fn close(&mut self, cx: &mut Cx, win: WinId) {
+        if self.switcher == Some(win) {
+            self.switcher = None;
+            cx.close(win);
+        }
     }
 
     fn persistent(&self) -> bool {

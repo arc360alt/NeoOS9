@@ -164,6 +164,8 @@ struct Item {
     icon32: Image,
     icon16: Image,
     alias: bool,
+    /// Its label (0 = none), as on Mac OS 9.
+    label: u8,
 }
 
 impl Item {
@@ -225,7 +227,12 @@ fn item_for_path(p: &Path, name: &str, apps: &[DesktopEntry]) -> Item {
                 icon16 = i;
             }
             let _ = apps;
-            return Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir: false, size, mtime, kind: "application".into(), icon32, icon16, alias };
+            let label = get_label(p);
+            if label > 0 {
+                icon32 = tint(&icon32, label);
+                icon16 = tint(&icon16, label);
+            }
+            return Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir: false, size, mtime, kind: "application".into(), icon32, icon16, alias, label };
         }
     }
     let exec = md.as_ref().map(|m| m.permissions().mode() & 0o111 != 0 && !is_dir).unwrap_or(false);
@@ -237,7 +244,92 @@ fn item_for_path(p: &Path, name: &str, apps: &[DesktopEntry]) -> Item {
         kind
     };
     let kind = if alias { format!("alias") } else { kind };
-    Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir, size, mtime, kind, icon32, icon16, alias }
+    let label = get_label(p);
+    if label > 0 {
+        icon32 = tint(&icon32, label);
+        icon16 = tint(&icon16, label);
+    }
+    Item { key: name.to_string(), name: display, target: Target::Path(p.to_path_buf()), is_dir, size, mtime, kind, icon32, icon16, alias, label }
+}
+
+/// Mac OS 9's labels: (name, colour).
+pub const LABELS: &[(&str, u32)] = &[
+    ("None", 0),
+    ("Essential", 0xFF_99_00),
+    ("Hot", 0xDD_00_00),
+    ("In Progress", 0xCC_00_99),
+    ("Cool", 0x00_99_DD),
+    ("Personal", 0x33_33_CC),
+    ("Project 1", 0x00_88_33),
+    ("Project 2", 0x88_55_22),
+];
+const LABEL_ATTR: &str = "user.neoos9.label";
+
+/// A file's label, kept in an extended attribute so it moves with the file.
+fn get_label(p: &Path) -> u8 {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(cp), Ok(cn)) = (std::ffi::CString::new(p.as_os_str().as_bytes()), std::ffi::CString::new(LABEL_ATTR)) else { return 0 };
+    let mut buf = [0u8; 4];
+    let n = unsafe { libc::getxattr(cp.as_ptr(), cn.as_ptr(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    if n <= 0 {
+        return 0;
+    }
+    std::str::from_utf8(&buf[..n as usize]).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|&l| (l as usize) < LABELS.len()).unwrap_or(0)
+}
+
+fn set_label(p: &Path, label: u8) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cp = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+    let cn = std::ffi::CString::new(LABEL_ATTR)?;
+    let r = if label == 0 {
+        let r = unsafe { libc::removexattr(cp.as_ptr(), cn.as_ptr()) };
+        if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) { 0 } else { r }
+    } else {
+        let v = label.to_string();
+        unsafe { libc::setxattr(cp.as_ptr(), cn.as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0) }
+    };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// An icon coloured with a label, as Mac OS 9 did: its light parts take the
+/// colour, its dark parts stay dark.
+fn tint(img: &Image, label: u8) -> Image {
+    let c = LABELS.get(label as usize).map(|l| l.1).unwrap_or(0);
+    let (cr, cg, cb) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    let mut out = img.clone();
+    for p in out.px.iter_mut() {
+        let a = *p >> 24;
+        if a == 0 {
+            continue;
+        }
+        let (r, g, b) = ((*p >> 16) & 0xFF, (*p >> 8) & 0xFF, *p & 0xFF);
+        *p = (a << 24) | ((r * cr / 255) << 16) | ((g * cg / 255) << 8) | (b * cb / 255);
+    }
+    out
+}
+
+/// Text drawn slanted (aliases' names are in italics, as on Mac OS 9).
+fn draw_italic(c: &mut platinum::Canvas, f: &font::Font, x: i32, base: i32, text: &str, color: u32) {
+    let w = f.width(text) + 8;
+    let (h, b) = (24, 17);
+    let mut t = platinum::Canvas::new(w, h);
+    f.draw(&mut t, 0, b, text, 0xFF00_0001);
+    for y in 0..h {
+        let shift = (b - y + 1).div_euclid(4);
+        for xx in 0..w {
+            if t.px[(y * w + xx) as usize] == 0xFF00_0001 {
+                c.put(x + xx + shift, base - b + y, color);
+            }
+        }
+    }
+}
+
+fn draw_name(c: &mut platinum::Canvas, f: &font::Font, x: i32, base: i32, text: &str, color: u32, italic: bool) {
+    if italic {
+        draw_italic(c, f, x, base, text, color);
+    } else {
+        f.draw(c, x, base, text, color);
+    }
 }
 
 /// Turn a file's execute permission on (for everyone who can read it) or off.
@@ -262,6 +354,7 @@ fn special(key: &str, name: &str, target: Target, icon: &str) -> Item {
         icon32: icons::icon_or_doc(icon, 32),
         icon16: icons::icon_or_doc(icon, 16),
         alias: false,
+        label: 0,
     }
 }
 
@@ -410,6 +503,10 @@ struct Folder {
     marquee: Option<(i32, i32, i32, i32)>,
     type_buf: (String, Instant),
     size: (i32, i32),
+    /// The desktop size icon positions were last fitted to (0 = not yet).
+    fit_size: (i32, i32),
+    /// The desktop: the main display's area (logical), where icons line up.
+    desk_area: Option<Rect>,
 }
 
 enum Act {
@@ -431,6 +528,10 @@ struct InfoWin {
     size: Arc<Mutex<Option<(u64, u64)>>>,
     locked: bool,
     exec: bool,
+    /// General Information, Sharing or Memory.
+    pane: usize,
+    /// Memory use of a program's running copies, and when it was measured.
+    mem: Option<(std::time::Instant, String)>,
 }
 
 struct FindWin {
@@ -685,6 +786,8 @@ impl Seeker {
             marquee: None,
             type_buf: (String::new(), Instant::now()),
             size: cx.size(id),
+            fit_size: (0, 0),
+            desk_area: None,
         };
         if matches!(loc, Loc::Apps) {
             let _ = self.apps();
@@ -809,10 +912,10 @@ impl Seeker {
         }
         let locked = it.path().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.permissions().mode() & 0o200 == 0).unwrap_or(false);
         let n = self.infos.len() as i32;
-        let id = cx.open_window(WindowSpec::new(&format!("{} Info", it.name), 340, 330).fixed().at(160 + n * 20, 80 + n * 20));
+        let id = cx.open_window(WindowSpec::new(&format!("{} Info", it.name), 340, 370).fixed().at(160 + n * 20, 80 + n * 20));
         cx.set_timer(300);
         let exec = it.path().map(xdg::is_executable).unwrap_or(false);
-        self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked, exec });
+        self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked, exec, pane: 0, mem: None });
     }
 
     fn open_find(&mut self, cx: &mut Cx) {
@@ -1071,6 +1174,20 @@ impl Seeker {
                     self.open_info(cx, it);
                 }
             }
+            "s.connect" => crate::servers::open(None),
+            l if l.starts_with("s.label:") => {
+                let n: u8 = l["s.label:".len()..].parse().unwrap_or(0);
+                for it in sel {
+                    if let Some(p) = it.path() {
+                        if let Err(e) = set_label(p, n) {
+                            cx.alert(None, "err", "stop", &format!("“{}” couldn't be labelled.", it.name), &format!("This disk may not support labels ({e})."), &["OK"]);
+                            break;
+                        }
+                    }
+                }
+                self.refresh_all();
+                cx.redraw_all();
+            }
             "s.duplicate" => {
                 for it in sel {
                     if let (Target::Path(p), true) = (&it.target, it.movable()) {
@@ -1275,6 +1392,9 @@ impl Seeker {
             v.push(MenuItem::new("s.duplicate", "Duplicate").enabled(movable && !in_trash));
             v.push(MenuItem::new("s.alias", "Make Alias").enabled(movable && !in_trash));
             v.push(MenuItem::new("s.copy_paths", "Copy"));
+            if movable {
+                v.push(MenuItem::new("", "Label").sub(label_items(sel.iter().find_map(|i| i.path().map(|_| i.label)))));
+            }
             if !is_admin() && sel.len() == 1 && sel[0].is_dir && sel[0].path().is_some() {
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new("s.admin", "Open as Administrator…"));
@@ -1453,10 +1573,11 @@ impl Folder {
     /// Grid slots: desktop fills columns from the right, windows rows.
     fn slot(&self, n: i32, cw: i32, ch: i32) -> (i32, i32) {
         if self.desktop {
-            let rows = ((ch - desk_top() - 4 - 70) / CELL_H).max(1);
+            let a = self.desk_area.unwrap_or(Rect::new(0, 0, cw, ch));
+            let rows = ((a.h - desk_top() - 4 - 70) / CELL_H).max(1);
             let col = n / rows;
             let row = n % rows;
-            (cw - CELL_W - 6 - col * CELL_W, desk_top() + row * CELL_H)
+            (a.right() - CELL_W - 6 - col * CELL_W, a.y + desk_top() + row * CELL_H)
         } else {
             let cols = ((cw - 8) / CELL_W).max(1);
             (6 + (n % cols) * CELL_W, 6 + (n / cols) * CELL_H)
@@ -1473,7 +1594,8 @@ impl Folder {
                 continue;
             }
             if self.desktop && k == "::trash" {
-                let p = (cw - CELL_W - 6, ch - CELL_H - 4);
+                let a = self.desk_area.unwrap_or(Rect::new(0, 0, cw, ch));
+                let p = (a.right() - CELL_W - 6, a.bottom() - CELL_H - 4);
                 self.pos.insert(k, p);
                 continue;
             }
@@ -1515,7 +1637,8 @@ impl Folder {
             let mut best: Option<(i32, (i32, i32))> = None;
             for n in 0..3000 {
                 let sl = self.slot(n, cr.w, cr.h);
-                if taken.iter().any(|&t| near(t, sl)) {
+                // Desktop columns run on leftwards past the screen's edge.
+                if sl.0 < 0 || taken.iter().any(|&t| near(t, sl)) {
                     continue;
                 }
                 let d = (sl.0 - p.0).abs() + (sl.1 - p.1).abs();
@@ -1534,7 +1657,14 @@ impl Folder {
     /// distance from the right edge, the Trash its corner, and icons left
     /// off screen come back into the nearest free cells.
     fn fit_desktop(&mut self, w: i32, h: i32) {
-        let (ow, oh) = self.size;
+        // Fitted from the size they were last placed for; the first time
+        // (positions saved on another screen) just rescue stray icons.
+        let (ow, oh) = if self.fit_size == (0, 0) { (w, h) } else { self.fit_size };
+        self.fit_size = (w, h);
+        if (ow, oh) == (w, h) && self.pos.values().all(|p| p.0 >= 0 && p.1 >= desk_top() && p.0 <= w - CELL_W && p.1 <= h - CELL_H) {
+            self.size = (w, h);
+            return;
+        }
         let dx = w - ow;
         let trash_corner = (ow - CELL_W - 6, oh - CELL_H - 4);
         for (k, p) in self.pos.iter_mut() {
@@ -1652,6 +1782,13 @@ impl Folder {
     fn ui(&mut self, ui: &mut Ui, bg: Option<&Image>) -> Vec<Act> {
         let mut acts = vec![];
         let (w, h) = (ui.w, ui.h);
+        if self.desktop {
+            let (m, sc) = (ui.cx.x.primary_monitor(), ui.cx.scale);
+            self.desk_area = Some(Rect::new(m.x / sc, m.y / sc, m.w / sc, m.h / sc));
+        }
+        if self.desktop && self.fit_size != (w, h) {
+            self.fit_desktop(w, h);
+        }
         self.size = (w, h);
         let cr = self.content_rect(w, h);
         let active = ui.window_focused();
@@ -2126,16 +2263,17 @@ impl Folder {
             }
             let lr = lr.offset(ox, oy);
             let label = if sel { it.name.clone() } else { f.truncate_middle(&it.name, CELL_W - 6) };
+            let lx = lr.x + (lr.w - f.width(&label)) / 2;
             if sel {
                 ui.c.fill(lr, BLACK);
-                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, WHITE);
+                draw_name(ui.c, f, lx, lr.y + 10, &label, WHITE, it.alias);
             } else if self.desktop {
                 // Labels on the desktop sit on a white strip, as on Mac OS 9.
                 let ghost = matches!(&it.target, Target::Volume(v) if !v.mounted);
                 ui.c.fill(lr, WHITE);
-                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, if ghost { gray(8) } else { BLACK });
+                draw_name(ui.c, f, lx, lr.y + 10, &label, if ghost { gray(8) } else { BLACK }, it.alias);
             } else {
-                f.draw_centered(ui.c, lr.x + lr.w / 2, lr.y + 10, &label, if it.alias { gray(3) } else { BLACK });
+                draw_name(ui.c, f, lx, lr.y + 10, &label, BLACK, it.alias);
             }
         }
     }
@@ -2207,11 +2345,11 @@ impl Folder {
                 let nw = cols[0].1 - (name_x - x0) - 4;
                 let label = f.truncate_middle(&it.name, nw);
                 if sel {
-                    let lw = f.width(&label) + 4;
+                    let lw = f.width(&label) + 4 + if it.alias { 3 } else { 0 };
                     ui.c.fill(Rect::new(name_x - 2, y + 3, lw, 13), BLACK);
-                    f.draw(ui.c, name_x, y + 13, &label, WHITE);
+                    draw_name(ui.c, f, name_x, y + 13, &label, WHITE, it.alias);
                 } else {
-                    f.draw(ui.c, name_x, y + 13, &label, BLACK);
+                    draw_name(ui.c, f, name_x, y + 13, &label, BLACK, it.alias);
                 }
             }
             let date = if it.mtime > 0 { xdg::format_short_date(it.mtime, twenty_four) } else { "—".into() };
@@ -2315,6 +2453,7 @@ impl App for Seeker {
                     MenuItem::new("s.info", "Get Info").key("I").enabled(has_sel),
                     MenuItem::new("s.duplicate", "Duplicate").key("D").enabled(movable && !in_trash),
                     MenuItem::new("s.alias", "Make Alias").key("M").enabled(movable && !in_trash),
+                    MenuItem::new("", "Label").sub(label_items(sel.iter().find_map(|i| i.path().map(|_| i.label)))).enabled(movable),
                     MenuItem::new("s.put_away", "Put Away").key("Y").enabled(in_trash || sel.iter().any(|i| matches!(&i.target, Target::Volume(v) if v.removable))),
                     MenuItem::new("s.trash", "Move to Trash").key("Del").enabled(movable && !in_trash),
                     MenuItem::sep(),
@@ -2363,6 +2502,7 @@ impl App for Seeker {
                     MenuItem::new("s.disk", "Startup Disk").key("shift+C"),
                     MenuItem::new("s.trash_window", "Trash"),
                     MenuItem::sep(),
+                    MenuItem::new("s.connect", "Connect to Server…").key("K"),
                     MenuItem::new("s.terminal_here", "Open Terminal Here").key("shift+T").enabled(can_new || f.map(|f| f.desktop).unwrap_or(false)),
                 ],
             ),
@@ -2538,6 +2678,22 @@ impl Seeker {
         let it = info.item.clone();
         ui.image(&it.icon32, 16, 12);
         let editable = it.movable();
+        // Show: General Information / Sharing / Memory.
+        ui.label(16, 66, "Show:");
+        let mut pane = info.pane;
+        if ui.popup_str(Rect::new(60, 52, 180, 20), &["General Information", "Sharing", "Memory"], &mut pane) {
+            info.pane = pane;
+        }
+        if info.pane != 0 {
+            ui.label_bold(58, 32, &it.name);
+            ui.separator(12, w - 12, 82);
+            if info.pane == 1 {
+                sharing_pane(ui, info);
+            } else {
+                memory_pane(ui, info);
+            }
+            return;
+        }
         let resp = if editable { ui.text_field(Rect::new(58, 16, w - 74, 22), &mut info.name) } else {
             ui.label_bold(58, 32, &it.name);
             Default::default()
@@ -2548,8 +2704,8 @@ impl Seeker {
                 rename = Some((p.to_path_buf(), info.name.text.clone()));
             }
         }
-        ui.separator(12, w - 12, 48);
-        let mut y = 70;
+        ui.separator(12, w - 12, 82);
+        let mut y = 102;
         let row = |ui: &mut Ui, y: i32, k: &str, v: &str| {
             let f = font::views();
             let kw = f.width(k);
@@ -2580,6 +2736,24 @@ impl Seeker {
         y += row(ui, y, "Size:", &size);
         let wher = it.path().and_then(|p| p.parent()).map(|p| p.display().to_string()).unwrap_or_else(|| "—".into());
         y += row(ui, y, "Where:", &wher);
+        if editable {
+            if let Some(p) = it.path().map(|p| p.to_path_buf()) {
+                font::views().draw(ui.c, 96 - font::views().width("Label:"), y, "Label:", BLACK);
+                let names: Vec<&str> = LABELS.iter().map(|l| l.0).collect();
+                let mut l = info.item.label as usize;
+                if ui.popup_str(Rect::new(102, y - 14, 130, 20), &names, &mut l) {
+                    if set_label(&p, l as u8).is_ok() {
+                        let mut fresh = item_for_path(&p, &info.item.key, &[]);
+                        fresh.name = info.item.name.clone();
+                        info.item = fresh;
+                        self.refresh_all();
+                        ui.cx.redraw_all();
+                        return;
+                    }
+                }
+                y += 24;
+            }
+        }
         if let Some(p) = it.path() {
             if let Ok(md) = std::fs::symlink_metadata(p) {
                 y += row(ui, y, "Created:", &xdg::format_timestamp(md.ctime(), twenty_four));
@@ -2745,4 +2919,146 @@ impl Seeker {
             ui.frame_in(250);
         }
     }
+}
+
+fn label_items(cur: Option<u8>) -> Vec<MenuItem> {
+    LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, col))| {
+            let mut m = MenuItem::new(&format!("s.label:{i}"), name).checked(cur == Some(i as u8));
+            if *col != 0 {
+                let mut img = Image::new(12, 12);
+                for y in 1..11 {
+                    for x in 1..11 {
+                        img.px[y * 12 + x] = 0xFF00_0000 | if x == 1 || y == 1 || x == 10 || y == 10 { 0 } else { *col };
+                    }
+                }
+                m.icon = Some(img);
+            }
+            m
+        })
+        .collect()
+}
+
+fn user_name(uid: u32) -> String {
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() { uid.to_string() } else { std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().to_string() }
+    }
+}
+
+fn group_name(gid: u32) -> String {
+    unsafe {
+        let gr = libc::getgrgid(gid);
+        if gr.is_null() { gid.to_string() } else { std::ffi::CStr::from_ptr((*gr).gr_name).to_string_lossy().to_string() }
+    }
+}
+
+/// Get Info's Sharing pane: owner, group and who may read, change or run it.
+fn sharing_pane(ui: &mut Ui, info: &mut InfoWin) {
+    let Some(p) = info.item.path().map(|p| p.to_path_buf()) else {
+        ui.small(16, 110, "Sharing settings aren't available for this item.");
+        return;
+    };
+    let Ok(md) = std::fs::metadata(&p) else { return };
+    let mine = md.uid() == unsafe { libc::getuid() };
+    let f = font::views();
+    f.draw(ui.c, 16, 108, &format!("Owner: {}", user_name(md.uid())), BLACK);
+    f.draw(ui.c, 16, 124, &format!("Group: {}", group_name(md.gid())), BLACK);
+    let run = if info.item.is_dir { "Open" } else { "Run" };
+    let cols = [("Read", 4u32), ("Change", 2), (run, 1)];
+    let (x0, y0) = (110, 150);
+    for (k, (name, _)) in cols.iter().enumerate() {
+        f.draw(ui.c, x0 + k as i32 * 64, y0, name, BLACK);
+    }
+    let mode = md.mode();
+    let mut new_mode = mode;
+    for (r, (who, shift)) in [("Owner", 6u32), ("Group", 3), ("Everyone", 0)].iter().enumerate() {
+        let y = y0 + 10 + r as i32 * 24;
+        f.draw(ui.c, 16, y + 13, who, BLACK);
+        for (k, (_, bit)) in cols.iter().enumerate() {
+            let b = bit << shift;
+            let mut on = mode & b != 0;
+            if ui.checkbox_ex(x0 + 6 + k as i32 * 64, y, "", &mut on, mine) {
+                new_mode = if on { new_mode | b } else { new_mode & !b };
+            }
+        }
+    }
+    if new_mode != mode {
+        let mut perm = md.permissions();
+        perm.set_mode(new_mode & 0o7777);
+        if let Err(e) = std::fs::set_permissions(&p, perm) {
+            ui.cx.alert(Some(ui.win), "err", "stop", "The sharing settings could not be changed.", &e.to_string(), &["OK"]);
+        }
+        info.locked = new_mode & 0o200 == 0;
+        info.exec = new_mode & 0o111 != 0 && !info.item.is_dir;
+    }
+    if !mine {
+        ui.small(16, 250, "Only the owner can change these settings.");
+    }
+    ui.small(16, ui.h - 14, &fsops::mode_string(new_mode, info.item.is_dir));
+}
+
+/// The program an item starts, for the Memory pane.
+fn program_of(it: &Item) -> Option<String> {
+    match &it.target {
+        Target::App(e) => Some(e.exec_program()),
+        Target::Builtin(_) => Some("neoos9".into()),
+        Target::Path(p) if it.key.ends_with(".desktop") => DesktopEntry::parse(p, &it.key).map(|e| e.exec_program()),
+        Target::Path(p) if !it.is_dir && xdg::is_executable(p) => Some(p.to_string_lossy().to_string()),
+        _ => None,
+    }
+}
+
+/// Running copies of a program and the memory they use.
+fn program_memory(prog: &str) -> (usize, u64) {
+    let base = Path::new(prog).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let (mut n, mut kb) = (0, 0u64);
+    let Ok(rd) = std::fs::read_dir("/proc") else { return (0, 0) };
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let exe = std::fs::read_link(e.path().join("exe")).ok().and_then(|x| x.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
+        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+        if exe != base && comm.trim() != base {
+            continue;
+        }
+        let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+        if let Some(l) = status.lines().find(|l| l.starts_with("VmRSS:")) {
+            kb += l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            n += 1;
+        }
+    }
+    (n, kb)
+}
+
+/// Get Info's Memory pane: what the program uses while it runs.
+fn memory_pane(ui: &mut Ui, info: &mut InfoWin) {
+    let Some(prog) = program_of(&info.item) else {
+        ui.small(16, 110, "Memory information is only available for programs.");
+        return;
+    };
+    let fresh = info.mem.as_ref().map(|(t, _)| t.elapsed().as_millis() < 2000).unwrap_or(false);
+    if !fresh {
+        let (n, kb) = program_memory(&prog);
+        let text = if n == 0 { "Not running".to_string() } else { format!("{} in use by {} running cop{}", xdg::format_size(kb * 1024), n, if n == 1 { "y" } else { "ies" }) };
+        info.mem = Some((std::time::Instant::now(), text));
+    }
+    let f = font::views();
+    f.draw(ui.c, 16, 108, "Memory Requirements", BLACK);
+    ui.c.hline(16, ui.w - 16, 112, gray(9));
+    let rows = [
+        ("Program:", f.truncate(&prog, ui.w - 120)),
+        ("Currently:", info.mem.as_ref().map(|m| m.1.clone()).unwrap_or_default()),
+        ("Suggested:", "Linux gives programs memory as they need it,".into()),
+        ("", "so there's nothing to set here.".into()),
+    ];
+    for (k, (a, b)) in rows.iter().enumerate() {
+        let y = 132 + k as i32 * 18;
+        f.draw(ui.c, 96 - f.width(a), y, a, BLACK);
+        f.draw(ui.c, 104, y, b, BLACK);
+    }
+    ui.frame_in(2000);
 }

@@ -3,6 +3,36 @@
 set -e
 cd "$(dirname "$0")"
 
+# Downloaded on its own (wget …/install.sh): fetch NeoOS first, into the
+# folder Software Update keeps it in, and carry on from there.
+if [ ! -f crates/neoos9/Cargo.toml ]; then
+    case " $* " in *" -h "*|*" --help "*) ;; *)
+        SRC=${XDG_DATA_HOME:-$HOME/.local/share}/neoos9/source
+        if ! command -v git >/dev/null 2>&1; then
+            echo "Installing git (needed to download NeoOS 9)…"
+            S=""; [ "$(id -u)" != 0 ] && S=${NEOOS9_SUDO:-sudo}
+            if command -v pacman >/dev/null 2>&1; then $S pacman -S --needed --noconfirm git
+            elif command -v apt-get >/dev/null 2>&1; then $S apt-get update && $S apt-get install -y git
+            elif command -v dnf >/dev/null 2>&1; then $S dnf install -y git
+            elif command -v xbps-install >/dev/null 2>&1; then $S xbps-install -Sy git
+            elif command -v zypper >/dev/null 2>&1; then $S zypper --non-interactive install git
+            else echo "Please install git, then run this again." >&2; exit 1
+            fi
+        fi
+        if [ -d "$SRC/.git" ]; then
+            echo "Getting the newest NeoOS 9 into $SRC…"
+            git -C "$SRC" pull --ff-only || echo "(Couldn't update it; using what's there.)"
+        else
+            echo "Downloading NeoOS 9 into $SRC…"
+            rm -rf "$SRC"
+            mkdir -p "$(dirname "$SRC")"
+            git clone --depth 1 -b main https://github.com/arc360alt/NeoOS9.git "$SRC"
+        fi
+        exec sh "$SRC/install.sh" "$@"
+        ;;
+    esac
+fi
+
 usage() {
     cat <<'HELP'
 Usage: ./install.sh [options]
@@ -154,28 +184,33 @@ install_deps() {
             xorg-server xorg-xrandr xorg-xset xorg-xrdb xorg-xinit xorg-server-xephyr \
             dbus xdg-desktop-portal xdg-desktop-portal-gtk xdg-user-dirs libnotify \
             networkmanager playerctl ffmpeg alsa-utils libpulse udisks2 polkit glib2 \
-            curl unzip fontconfig ttf-dejavu sddm qt6-declarative || echo "(Some packages could not be installed.)"
+            curl unzip fontconfig ttf-dejavu sddm qt6-declarative \
+            bluez bluez-utils cups gvfs gvfs-smb xorg-setxkbmap || echo "(Some packages could not be installed.)"
     elif command -v apt-get >/dev/null 2>&1; then
         $PSUDO apt-get update
         $PSUDO apt-get install -y build-essential git cargo rustc pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
             xserver-xorg x11-xserver-utils xinit xserver-xephyr dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk \
             xdg-user-dirs libnotify-bin network-manager playerctl ffmpeg alsa-utils pulseaudio-utils udisks2 \
-            policykit-1 libglib2.0-bin curl unzip fontconfig fonts-dejavu sddm qml6-module-qtquick || echo "(Some packages could not be installed.)"
+            policykit-1 libglib2.0-bin curl unzip fontconfig fonts-dejavu sddm qml6-module-qtquick \
+            bluez cups gvfs gvfs-backends x11-xkb-utils || echo "(Some packages could not be installed.)"
     elif command -v dnf >/dev/null 2>&1; then
         $PSUDO dnf install -y gcc make git cargo rust pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
             xorg-x11-server-Xorg xrandr xset xrdb xinit xorg-x11-server-Xephyr dbus-x11 xdg-desktop-portal \
             xdg-desktop-portal-gtk xdg-user-dirs libnotify NetworkManager playerctl ffmpeg-free alsa-utils \
-            pulseaudio-utils udisks2 polkit glib2 curl unzip fontconfig dejavu-sans-fonts sddm || echo "(Some packages could not be installed.)"
+            pulseaudio-utils udisks2 polkit glib2 curl unzip fontconfig dejavu-sans-fonts sddm \
+            bluez cups gvfs gvfs-smb setxkbmap || echo "(Some packages could not be installed.)"
     elif command -v xbps-install >/dev/null 2>&1; then
         $PSUDO xbps-install -Sy base-devel git cargo rust pkg-config gtk+3-devel libwebkit2gtk41-devel \
             xorg-server xrandr xset xrdb xinit xorg-server-xephyr dbus xdg-desktop-portal xdg-desktop-portal-gtk \
             xdg-user-dirs libnotify NetworkManager playerctl ffmpeg alsa-utils pulseaudio-utils udisks2 polkit \
-            glib curl unzip fontconfig dejavu-fonts-ttf sddm || echo "(Some packages could not be installed.)"
+            glib curl unzip fontconfig dejavu-fonts-ttf sddm \
+            bluez cups gvfs gvfs-smb setxkbmap || echo "(Some packages could not be installed.)"
     elif command -v zypper >/dev/null 2>&1; then
         $PSUDO zypper --non-interactive install gcc make git cargo rust pkg-config gtk3-devel webkit2gtk3-devel \
             xorg-x11-server xrandr xset xrdb xinit xorg-x11-server-Xephyr dbus-1-x11 xdg-desktop-portal \
             xdg-desktop-portal-gtk xdg-user-dirs libnotify-tools NetworkManager playerctl ffmpeg alsa-utils \
-            pulseaudio-utils udisks2 polkit glib2-tools curl unzip fontconfig dejavu-fonts sddm || echo "(Some packages could not be installed.)"
+            pulseaudio-utils udisks2 polkit glib2-tools curl unzip fontconfig dejavu-fonts sddm \
+            bluez cups gvfs gvfs-backends setxkbmap || echo "(Some packages could not be installed.)"
     else
         echo "(Unknown package manager: install Rust, WebKitGTK 4.1, xrandr, NetworkManager, playerctl, ffmpeg and udisks2 yourself.)"
     fi
@@ -183,9 +218,17 @@ install_deps() {
     # Turn on the services that need it (systemd; other inits: by hand).
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         $PSUDO systemctl enable NetworkManager >/dev/null 2>&1 || true
+        $PSUDO systemctl enable --now bluetooth >/dev/null 2>&1 || true
+        $PSUDO systemctl enable --now cups >/dev/null 2>&1 || true
         if ! systemctl is-enabled display-manager >/dev/null 2>&1; then
             $PSUDO systemctl enable sddm >/dev/null 2>&1 || true
         fi
+    fi
+    # runit (Void): Bluetooth and printing services.
+    if [ -d /etc/sv ] && [ -d /var/service ]; then
+        for sv in bluetoothd cupsd dbus; do
+            [ -d "/etc/sv/$sv" ] && [ ! -e "/var/service/$sv" ] && $PSUDO ln -s "/etc/sv/$sv" /var/service/ 2>/dev/null || true
+        done
     fi
     xdg-user-dirs-update >/dev/null 2>&1 || true
 }

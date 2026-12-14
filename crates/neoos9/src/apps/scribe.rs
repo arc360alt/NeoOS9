@@ -557,6 +557,8 @@ impl App for Scribe {
                     MenuItem::sep(),
                     MenuItem::new("f.reveal", "Show in Seeker").enabled(has_path),
                     MenuItem::sep(),
+                    MenuItem::new("f.print", "Print…").key("P"),
+                    MenuItem::sep(),
                     MenuItem::new("f.quit", "Quit").key("Q"),
                 ],
             ),
@@ -610,6 +612,11 @@ impl App for Scribe {
         match id {
             "f.new" => {
                 self.new_doc(cx, None);
+            }
+            "f.print" => {
+                if let Some(i) = i {
+                    crate::printing::print_text(&self.docs[i].title(i), &self.docs[i].buf.text);
+                }
             }
             "f.open" => {
                 let dir = i.and_then(|i| self.docs[i].path.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf())));

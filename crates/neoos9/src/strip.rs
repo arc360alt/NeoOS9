@@ -11,7 +11,23 @@ use platinum::{gray, icons, Image, Rect, BLACK, WHITE};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::*;
 
-const CAP: i32 = 2;
+/// The collapse box at the strip's screen-edge end, and the scroll arrows.
+const CB: i32 = 12;
+const AR: i32 = 11;
+/// The pointed tab narrows over this many pixels.
+const TAB_SLOPE: i32 = 8;
+
+/// Where everything sits, in strip coordinates (0 = the strip's own left
+/// end at full width).
+struct Slots {
+    mods: Vec<Rect>,
+    trays: Vec<Rect>,
+    tray_box: Option<Rect>,
+    collapse: Rect,
+    left_arrow: Rect,
+    right_arrow: Rect,
+    tab: Rect,
+}
 
 /// The strip's measurements for its size setting (small, medium, large).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -31,7 +47,7 @@ pub fn dims(size: &str) -> Dims {
         "large" => 32,
         _ => 16,
     };
-    Dims { h: icon + 6, mw: icon + 14, tw: icon + 6, tab: 14 + (icon - 16) / 2, icon }
+    Dims { h: icon + 8, mw: icon + 14, tw: icon + 6, tab: 15 + (icon - 16) / 2, icon }
 }
 const ANIM_MS: f32 = 140.0;
 /// How long an auto-hiding strip stays after the pointer leaves it.
@@ -63,6 +79,7 @@ pub enum Module {
     Media,
     Monitor,
     Network,
+    Bluetooth,
     Battery,
     Energy,
     Session,
@@ -73,6 +90,7 @@ pub const ALL: &[(Module, &str, &str)] = &[
     (Module::Media, "media", "Media Player"),
     (Module::Monitor, "monitor", "Monitor Resolution"),
     (Module::Network, "network", "Network"),
+    (Module::Bluetooth, "bluetooth", "Bluetooth"),
     (Module::Battery, "battery", "Battery"),
     (Module::Energy, "energy", "Energy Settings"),
     (Module::Session, "session", "Log Out"),
@@ -89,6 +107,7 @@ impl Module {
             Module::Network => neoui::xdg::which("nmcli").is_some(),
             Module::Battery => battery().is_some(),
             Module::Monitor => neoui::xdg::which("xrandr").is_some(),
+            Module::Bluetooth => crate::bluetooth::available(),
             _ => true,
         }
     }
@@ -99,6 +118,7 @@ impl Module {
                 Module::Media => "audio-cd",
                 Module::Monitor => "ext-display",
                 Module::Network => "ext-wifi",
+                Module::Bluetooth => "ext-bluetooth",
                 Module::Battery => "ext-power",
                 Module::Energy => "ext-power",
                 Module::Session => "cp-users",
@@ -160,6 +180,7 @@ pub struct Strip {
     hide_anim: Option<(f32, f32, Instant)>,
     hide_at: f32,
     hover_at: Option<Instant>,
+    cb_down: bool,
 }
 
 #[allow(non_snake_case)]
@@ -195,6 +216,7 @@ impl Strip {
             hide_anim: None,
             hide_at: 0.0,
             hover_at: None,
+            cb_down: false,
         };
         st.send_layer(cx);
         st
@@ -236,13 +258,16 @@ impl Strip {
     /// when the pointer touches the screen edge beside it.
     pub fn autohide_tick(&mut self, cx: &mut Cx, tray: usize) {
         let s = cx.scale;
-        let (sw, sh) = cx.x.screen_size();
+        // Everything relative to the main display.
+        let m = cx.x.primary_monitor();
+        let (sw, sh) = (m.w, m.h);
         let w = self.target_width(tray);
         let top = self.top(sh / s);
         let x = if self.right { sw / s - w } else { 0 };
         let shown = Rect::new(x * s, top * s, w * s, self.d.h * s);
         let Some(p) = cx.x.conn.query_pointer(cx.x.root).ok().and_then(|c| c.reply().ok()) else { return };
-        let (px, py) = (p.root_x as i32, p.root_y as i32);
+        let (px, py) = (p.root_x as i32 - m.x, p.root_y as i32 - m.y);
+        let shown_abs = shown.offset(m.x, m.y);
         let edge = 2 * s;
         let at_edge = if self.at_bottom(sh / s) {
             py >= sh - edge && px >= shown.x - 40 * s && px < shown.right() + 40 * s
@@ -256,7 +281,7 @@ impl Strip {
             self.hover_at = Some(Instant::now());
         }
         let lingering = self.hover_at.map(|t| t.elapsed() < LINGER).unwrap_or(false);
-        let hide = !lingering && covered(cx, shown, self.win);
+        let hide = !lingering && covered(cx, shown_abs, self.win);
         self.slide(cx, hide);
     }
 
@@ -300,7 +325,7 @@ impl Strip {
 
     fn full_width(&self, tray: usize) -> i32 {
         let Dims { mw: MW, tw: TW, tab: TAB, .. } = self.d;
-        CAP + self.modules.len() as i32 * MW + tray as i32 * TW + if tray > 0 { 4 } else { 0 } + TAB
+        1 + CB + 1 + AR + 1 + self.modules.len() as i32 * (MW + 1) + if tray > 0 { tray as i32 * TW + 4 + 1 } else { 0 } + AR + TAB
     }
 
     fn target_width(&self, tray: usize) -> i32 {
@@ -335,10 +360,10 @@ impl Strip {
     fn place(&mut self, cx: &Cx, w: i32) {
         self.send_layer(cx);
         let s = cx.scale;
-        let (sw, sh) = cx.x.screen_size();
-        let (sw, sh) = (sw / s, sh / s);
-        let mut x = if self.right { sw - w } else { 0 };
-        let mut y = self.top(sh);
+        let m = cx.x.primary_monitor();
+        let (sw, sh) = (m.w / s, m.h / s);
+        let mut x = if self.right { sw - w } else { 0 } + m.x / s;
+        let mut y = self.top(sh) + m.y / s;
         let H = self.d.h;
         // Auto-hidden: slid off the screen but for a sliver.
         let (f, _) = self.hide_now();
@@ -359,6 +384,7 @@ impl Strip {
                 aux = aux.stack_mode(StackMode::ABOVE);
             }
             let _ = cx.x.conn.configure_window(self.win, &aux);
+            self.reshape(cx, w);
             cx.x.flush();
         }
     }
@@ -367,27 +393,69 @@ impl Strip {
         self.geom = (0, 0, 0, 0);
     }
 
-    /// Slots in strip coordinates (0 = the strip's own left end at full
-    /// width): modules, tray icons and the tab.
-    fn slots(&self, tray: usize) -> (Vec<Rect>, Vec<Rect>, Rect) {
+    fn slots(&self, tray: usize) -> Slots {
         let full = self.full_width(tray);
         let Dims { h: H, mw: MW, tw: TW, tab: TAB, .. } = self.d;
-        let mut x = if self.right { TAB } else { CAP };
-        let mut m = vec![];
+        let bh = H - 2;
+        let mut x = if self.right { TAB } else { 1 };
+        let mut collapse = Rect::new(x, 1, CB, bh);
+        if !self.right {
+            x += CB + 1;
+        }
+        let left_arrow = Rect::new(x, 1, AR, bh);
+        x += AR + 1;
+        let mut mods = vec![];
         for _ in &self.modules {
-            m.push(Rect::new(x, 0, MW, H));
-            x += MW;
+            mods.push(Rect::new(x, 1, MW, bh));
+            x += MW + 1;
         }
+        let mut trays = vec![];
+        let mut tray_box = None;
         if tray > 0 {
-            x += 2;
+            let r = Rect::new(x, 1, tray as i32 * TW + 4, bh);
+            for i in 0..tray as i32 {
+                trays.push(Rect::new(x + 2 + i * TW, 0, TW, H));
+            }
+            tray_box = Some(r);
+            x += r.w + 1;
         }
-        let mut t = vec![];
-        for _ in 0..tray {
-            t.push(Rect::new(x, 0, TW, H));
-            x += TW;
+        let right_arrow = Rect::new(x, 1, AR, bh);
+        x += AR + 1;
+        if self.right {
+            collapse = Rect::new(x, 1, CB, bh);
         }
         let tab = if self.right { Rect::new(0, 0, TAB, H) } else { Rect::new(full - TAB, 0, TAB, H) };
-        (m, t, tab)
+        Slots { mods, trays, tray_box, collapse, left_arrow, right_arrow, tab }
+    }
+
+    /// How far the pointed tab reaches across on row `y`, from its flat side.
+    fn tab_reach(&self, y: i32) -> i32 {
+        let Dims { h: H, tab: TAB, .. } = self.d;
+        let e = y.min(H - 1 - y);
+        (TAB - TAB_SLOPE + e).min(TAB)
+    }
+
+    /// Cut the window to the strip's outline, so the desktop shows around
+    /// the tab's point.
+    fn reshape(&self, cx: &Cx, w: i32) {
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        let s = cx.scale;
+        let Dims { h: H, tab: TAB, .. } = self.d;
+        // Physical edges come from rounding each logical edge, so
+        // neighbouring rows and columns always meet (at fractional
+        // scales, rounding positions and sizes separately left gaps).
+        let px = |v: i32| v * s;
+        let rect = |x0: i32, y0: i32, x1: i32, y1: i32| Rectangle { x: px(x0) as i16, y: px(y0) as i16, width: (px(x1) - px(x0)).max(0) as u16, height: (px(y1) - px(y0)).max(0) as u16 };
+        let mut rects = vec![];
+        if w > TAB {
+            rects.push(if self.right { rect(TAB, 0, w, H) } else { rect(0, 0, w - TAB, H) });
+        }
+        for y in 0..H {
+            let reach = self.tab_reach(y);
+            let x = if self.right { TAB - reach } else { w - TAB };
+            rects.push(rect(x, y, x + reach, y + 1));
+        }
+        let _ = cx.x.conn.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, self.win, 0, 0, &rects);
     }
 
     /// Draw and handle input. Returns physical positions for tray icons
@@ -412,26 +480,22 @@ impl Strip {
         let full = self.full_width(tray);
         // Draw against the window's actual width (it lags while resizing).
         let ox = if self.right { 0 } else { ui.w - full };
-        let (mods, trays, tab) = self.slots(tray);
+        let sl = self.slots(tray);
+        let (mods, trays) = (&sl.mods, &sl.trays);
+        let tab = sl.tab;
         let c = &mut *ui.c;
-        c.fill(Rect::new(0, 0, ui.w, H), gray(0xD));
-        // The body: outlined except along the screen edge.
-        let body = if self.right { Rect::new(ox + TAB - 1, 0, full - TAB + 1, H) } else { Rect::new(ox, 0, full - TAB + 1, H) };
-        c.hline(body.x, body.right() - 1, 0, BLACK);
-        c.hline(body.x, body.right() - 1, H - 1, BLACK);
-        c.hline(body.x, body.right() - 1, 1, WHITE);
-        c.hline(body.x, body.right() - 1, H - 2, gray(0xA));
+        // The body is black; every control is a raised button on it.
+        c.fill(Rect::new(0, 0, ui.w, H), BLACK);
         for (k, r) in mods.iter().enumerate() {
             let r = r.offset(ox, 0);
-            if self.pressed == Some(k) {
-                c.fill(Rect::new(r.x, 1, r.w, H - 2), gray(0x9));
-                c.hline(r.x, r.right() - 1, 1, gray(6));
-            }
+            bevel(c, r, self.pressed == Some(k));
+            let iy = (H - IC) / 2;
             let m = self.modules[k];
             match m {
                 Module::Battery | Module::Sound => {
                     // Drawn at 16 pixels, then scaled to the strip's size.
                     let mut small = platinum::Canvas::new(16, 16);
+                    small.fill(Rect::new(0, 0, 16, 16), gray(0xC));
                     if m == Module::Sound {
                         draw_speaker(&mut small, 0, 0);
                     } else {
@@ -439,50 +503,90 @@ impl Strip {
                     }
                     let img = small.snapshot(Rect::new(0, 0, 16, 16));
                     let img = if IC == 16 { img } else { img.resized(IC, IC) };
-                    c.image(&img, r.x + 3, 3);
+                    c.image(&img, r.x + 4, iy);
                 }
                 _ => {
                     if let Some(i) = &self.icons[k] {
-                        c.image(i, r.x + 3, 3);
+                        c.image(i, r.x + 4, iy);
                     }
                 }
             }
             // The pop-up arrow.
-            let (ax, ay) = (r.x + IC + 6, H / 2 - 3);
+            let (ax, ay) = (r.x + IC + 7, H / 2 - 3);
             for i in 0..3 {
                 c.vline(ax + i, ay + i, ay + 6 - i, BLACK);
             }
-            c.vline(r.right() - 1, 2, H - 3, gray(9));
-            c.vline(r.right(), 2, H - 3, WHITE);
         }
-        if let Some(first) = trays.first() {
-            let x = first.x + ox - 2;
-            c.vline(x, 2, H - 3, gray(9));
-            c.vline(x + 1, 2, H - 3, WHITE);
+        if let Some(b) = sl.tray_box {
+            bevel(c, b.offset(ox, 0), false);
         }
-        // The tab.
+        let cb = sl.collapse.offset(ox, 0);
+        bevel(c, cb, self.cb_down);
+        let (bx, by) = (cb.x + (cb.w - 8) / 2, cb.y + (cb.h - 8) / 2);
+        c.fill(Rect::new(bx, by, 8, 8), gray(8));
+        c.hline(bx, bx + 7, by, gray(4));
+        c.vline(bx, by, by + 7, gray(4));
+        c.hline(bx + 1, bx + 7, by + 7, WHITE);
+        c.vline(bx + 7, by + 1, by + 7, WHITE);
+        for (r, left) in [(sl.left_arrow, true), (sl.right_arrow, false)] {
+            let r = r.offset(ox, 0);
+            bevel(c, r, false);
+            scroll_arrow(c, r, left);
+        }
+        // The pointed tab, its flat side against the strip.
         let t = tab.offset(ox, 0);
-        c.fill(t, gray(0xC));
-        c.outline(t, BLACK);
-        // Rounded outer corners.
-        let (cx0, cx1) = if self.right { (t.x, t.x + 1) } else { (t.right() - 1, t.right() - 2) };
-        for &(x, y) in &[(cx0, t.y), (cx0, t.bottom() - 1)] {
-            c.put(x, y, gray(0xD));
+        let right = self.right;
+        let px = |dx: i32| if right { t.right() - 1 - dx } else { t.x + dx };
+        for y in 0..H {
+            let reach = self.tab_reach(y);
+            for dx in 0..reach {
+                let edge = y == 0 || y == H - 1 || dx == 0 || dx == reach - 1;
+                let col = if edge {
+                    BLACK
+                } else if y == 1 || dx == 1 {
+                    WHITE
+                } else if y == H - 2 || dx == reach - 2 {
+                    gray(8)
+                } else {
+                    gray(0xC)
+                };
+                c.put(px(dx), y, col);
+            }
         }
-        c.put(cx1, t.y + 1, BLACK);
-        c.put(cx1, t.bottom() - 2, BLACK);
-        c.put(cx0, t.y + 1, gray(0xD));
-        c.put(cx0, t.bottom() - 2, gray(0xD));
-        c.vline(if self.right { t.x + 1 } else { t.x + 1 }, t.y + 2, t.bottom() - 3, WHITE);
-        for k in 0..3 {
-            let x = t.x + 4 + k * 2;
-            c.vline(x, 6, H - 7, gray(6));
-            c.vline(x + 1, 6, H - 7, WHITE);
+        // A grip of dots, and the little pill.
+        let mut y = 5;
+        let mut j = 0;
+        while y < H - 5 {
+            let dx = 3 + (j % 2) * 2;
+            c.put(px(dx), y, gray(6));
+            c.put(px(dx + 1), y + 1, WHITE);
+            y += 2;
+            j += 1;
+        }
+        let pill = TAB - TAB_SLOPE + 1;
+        for y in H / 2 - 5..H / 2 + 5 {
+            let end = y == H / 2 - 5 || y == H / 2 + 4;
+            for dx in pill..pill + 4 {
+                let side = dx == pill || dx == pill + 3;
+                if end && side {
+                    continue;
+                }
+                c.put(px(dx), y, if end || side { BLACK } else { WHITE });
+            }
         }
 
         // Input.
         let (mx, my) = ui.mouse();
         let s = ui.cx.scale;
+        if ui.pressed() && cb.contains(mx, my) {
+            self.cb_down = true;
+        }
+        if self.cb_down && !ui.mouse_down() {
+            self.cb_down = false;
+            if cb.contains(mx, my) {
+                chosen = Some("cs.collapse".into());
+            }
+        }
         if ui.pressed() && t.contains(mx, my) {
             let (rx, ry) = ui.root_mouse();
             self.drag = Some(Drag { rx0: rx, ry0: ry, y0: self.geom.1, moved: false });
@@ -514,16 +618,16 @@ impl Strip {
                     d.moved = true;
                 }
                 if d.moved {
-                    let (sw, _) = ui.cx.x.screen_size();
-                    self.y = Some(d.y0 + (ry - d.ry0) / s);
-                    self.right = rx > sw / 2;
+                    let m = ui.cx.x.primary_monitor();
+                    self.y = Some(d.y0 - m.y / s + (ry - d.ry0) / s);
+                    self.right = rx > m.x + m.w / 2;
                     ui.changed();
                 }
             } else {
                 let moved = d.moved;
                 self.drag = None;
                 if moved {
-                    let (_, sh) = ui.cx.x.screen_size();
+                    let sh = ui.cx.x.primary_monitor().h;
                     let top = self.top(sh / s);
                     let right = self.right;
                     let bottom = top >= sh / s - H;
@@ -540,7 +644,7 @@ impl Strip {
                 }
             }
         }
-        let pos = trays.iter().map(|r| ((r.x + ox + (TW - IC) / 2) * s, 3 * s)).collect();
+        let pos = trays.iter().map(|r| ((r.x + ox + (TW - IC) / 2) * s, (H - IC) / 2 * s)).collect();
         (pos, chosen)
     }
 
@@ -560,13 +664,38 @@ impl Strip {
         let items = module_menu(m);
         let full = self.full_width(tray);
         let ox = if self.right { 0 } else { ui.w - full };
-        let (mods, _, _) = self.slots(tray);
-        let r = mods[k].offset(ox, 0);
+        let r = self.slots(tray).mods[k].offset(ox, 0);
         let s = ui.cx.scale;
         let (_, mh) = pmenu::menu_size(&items);
         let (rx, top) = ui.to_root(r.x, 0);
         let ry = if top - mh * s >= self.bar_h * s { top - mh * s + 1 * s } else { top + self.d.h * s - 1 * s };
         ui.popup_menu_at(&items, rx, ry)
+    }
+}
+
+/// A Platinum raised button (pushed in when `down`).
+fn bevel(c: &mut platinum::Canvas, r: Rect, down: bool) {
+    let (face, hi, lo) = if down { (gray(9), gray(6), gray(0xB)) } else { (gray(0xC), WHITE, gray(8)) };
+    c.fill(r, face);
+    c.hline(r.x, r.right() - 2, r.y, hi);
+    c.vline(r.x, r.y, r.bottom() - 2, hi);
+    c.hline(r.x + 1, r.right() - 1, r.bottom() - 1, lo);
+    c.vline(r.right() - 1, r.y + 1, r.bottom() - 1, lo);
+}
+
+/// A hollow scroll arrow pointing left or right, centred in `r`.
+fn scroll_arrow(c: &mut platinum::Canvas, r: Rect, left: bool) {
+    let inside = |x: i32, dy: i32| (0..=7).contains(&x) && if x <= 4 { dy.abs() <= x } else { dy.abs() <= 2 };
+    let (x0, cy) = (r.x + (r.w - 8) / 2, r.y + r.h / 2 - 1);
+    for x in 0..8 {
+        for dy in -4..=4 {
+            if !inside(x, dy) {
+                continue;
+            }
+            let edge = !inside(x - 1, dy) || !inside(x + 1, dy) || !inside(x, dy - 1) || !inside(x, dy + 1);
+            let px = if left { x0 + x } else { x0 + 7 - x };
+            c.put(px, cy + dy, if edge { gray(4) } else { gray(0xE) });
+        }
     }
 }
 
@@ -700,11 +829,13 @@ fn module_menu(m: Module) -> Vec<MenuItem> {
                 let on = radio.trim() == "enabled";
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new(if on { "cs.wifi:off" } else { "cs.wifi:on" }, if on { "Turn Wi-Fi Off" } else { "Turn Wi-Fi On" }));
+                v.extend(crate::network::strip_items());
             }
             v.push(MenuItem::sep());
             v.push(MenuItem::new("mb.builtin:panel:network", "Network…"));
             v
         }
+        Module::Bluetooth => crate::bluetooth::strip_menu(),
         Module::Battery => {
             let (cap, st) = battery().unwrap_or((0, "Unknown".into()));
             let st = if st.is_empty() { String::new() } else { format!(" ({})", st.replace("Not charging", "Not Charging")) };
@@ -765,6 +896,7 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
     } else if let Some(l) = id.strip_prefix("cs.layer:") {
         let l = l.to_string();
         crate::apps::change_settings(cx, |s| s.set("control-strip-layer", &l));
+    } else if crate::bluetooth::strip_command(id) || crate::network::strip_command(id) {
     } else if id == "cs.hide" {
         crate::apps::change_settings(cx, |s| s.set_bool("control-strip", false));
     } else {

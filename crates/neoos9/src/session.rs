@@ -87,6 +87,19 @@ pub fn apply_saved_settings() {
     if xdg::which("xrandr").is_some() {
         apply_tear_free();
     }
+    // Extra displays, arranged as they were set in Monitors.
+    if xdg::which("xrandr").is_some() && !s.str_or("monitor-arrange", "").is_empty() {
+        let outs = crate::panels::parse_xrandr();
+        if let Some(main) = outs.iter().find(|o| o.primary && o.connected).or_else(|| outs.iter().find(|o| o.connected)).map(|o| o.name.clone()) {
+            for o in outs.iter().filter(|o| o.connected && o.name != main) {
+                let how = crate::panels::arrangement(&s, &o.name);
+                let _ = crate::panels::arrange(&o.name, &main, &how);
+            }
+        }
+    }
+    if let Some(l) = s.get("keyboard-layout").filter(|l| !l.is_empty()) {
+        run(&["setxkbmap", "-layout", l]);
+    }
 }
 
 fn autostart() {
@@ -190,6 +203,10 @@ pub fn run() {
     }
     setup_cursors();
     apply_saved_settings();
+    if crate::extensions::splash_enabled() {
+        crate::extensions::clear_started();
+        start("splash");
+    }
     let mut wm = match start("wm") {
         Some(c) => c,
         None => std::process::exit(1),
@@ -203,13 +220,15 @@ pub fn run() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let mut parts = vec![Part { name: "menubar", child: None, starts: vec![] }, Part { name: "seeker", child: None, starts: vec![] }, Part { name: "notifyd", child: None, starts: vec![] }, Part { name: "updater", child: None, starts: vec![] }];
+    let st = platinum::Settings::load();
+    let mut parts: Vec<Part> = ["menubar", "seeker", "notifyd", "updater"].into_iter().filter(|n| *n == "menubar" || crate::extensions::part_enabled(&st, n)).map(|name| Part { name, child: None, starts: vec![] }).collect();
     for p in parts.iter_mut() {
         p.child = start(p.name);
         p.starts.push(Instant::now());
     }
     std::thread::sleep(Duration::from_millis(300));
     autostart();
+    crate::extensions::signal_started();
     loop {
         std::thread::sleep(Duration::from_millis(500));
         if let Ok(Some(_)) = wm.try_wait() {
@@ -304,7 +323,7 @@ pub fn restart_desktop() {
     std::thread::sleep(Duration::from_millis(2500));
     let now: Vec<String> = running_parts().into_iter().map(|p| p.1).collect();
     for part in PARTS {
-        if !now.iter().any(|p| p == part) {
+        if !now.iter().any(|p| p == part) && (part == "menubar" || crate::extensions::part_enabled(&platinum::Settings::load(), part)) {
             let _ = xdg::spawn(&[exe(), part.to_string()], None);
         }
     }

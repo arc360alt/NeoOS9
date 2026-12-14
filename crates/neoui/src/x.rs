@@ -54,6 +54,11 @@ pub struct X {
     /// The last image uploaded to each window (logical pixels), so exposed
     /// areas can be repainted even while a nested loop (menus, drags) runs.
     pub backing: RefCell<std::collections::HashMap<Window, Backing>>,
+    /// The root window's size and when it was learned (the connection
+    /// setup's size goes stale when the resolution changes).
+    root_size: std::cell::Cell<Option<(std::time::Instant, (i32, i32))>>,
+    /// The main display's area (physical), cached like `root_size`.
+    primary: std::cell::Cell<Option<(std::time::Instant, platinum::Rect)>>,
 }
 
 pub struct Backing {
@@ -73,16 +78,49 @@ impl X {
         let visual = screen.root_visual;
         let max_req = conn.maximum_request_bytes();
         let keymap = Keymap::load(&conn);
-        Ok(X { conn, screen_num, root, atoms, depth, visual, pending: RefCell::new(VecDeque::new()), keymap: RefCell::new(keymap), max_req, gc: RefCell::new(None), cursors: RefCell::new(Default::default()), backing: RefCell::new(Default::default()) })
+        Ok(X { conn, screen_num, root, atoms, depth, visual, pending: RefCell::new(VecDeque::new()), keymap: RefCell::new(keymap), max_req, gc: RefCell::new(None), cursors: RefCell::new(Default::default()), backing: RefCell::new(Default::default()), root_size: Default::default(), primary: Default::default() })
     }
 
     pub fn screen(&self) -> &Screen {
         &self.conn.setup().roots[self.screen_num]
     }
 
+    /// The main (primary) display's area in physical pixels: where the menu
+    /// bar, the Control Strip and the desktop icons go.
+    pub fn primary_monitor(&self) -> platinum::Rect {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        if let Some((t, r)) = self.primary.get() {
+            if t.elapsed() < std::time::Duration::from_millis(500) {
+                return r;
+            }
+        }
+        let (sw, sh) = self.screen_size();
+        let mut r = platinum::Rect::new(0, 0, sw, sh);
+        if let Some(m) = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()) {
+            if let Some(p) = m.monitors.iter().find(|m| m.primary).or_else(|| m.monitors.first()) {
+                r = platinum::Rect::new(p.x as i32, p.y as i32, p.width as i32, p.height as i32);
+            }
+        }
+        self.primary.set(Some((std::time::Instant::now(), r)));
+        r
+    }
+
+    /// The screen's current size in physical pixels.
     pub fn screen_size(&self) -> (i32, i32) {
-        let s = self.screen();
-        (s.width_in_pixels as i32, s.height_in_pixels as i32)
+        if let Some((t, sz)) = self.root_size.get() {
+            if t.elapsed() < std::time::Duration::from_millis(500) {
+                return sz;
+            }
+        }
+        let sz = match self.conn.get_geometry(self.root).ok().and_then(|c| c.reply().ok()) {
+            Some(g) => (g.width as i32, g.height as i32),
+            None => {
+                let s = self.screen();
+                (s.width_in_pixels as i32, s.height_in_pixels as i32)
+            }
+        };
+        self.root_size.set(Some((std::time::Instant::now(), sz)));
+        sz
     }
 
     pub fn flush(&self) {
@@ -91,10 +129,17 @@ impl X {
 
     /// The next event: set-aside events first, then the connection.
     pub fn next_event(&self) -> Option<Event> {
-        if let Some(e) = self.pending.borrow_mut().pop_front() {
-            return Some(e);
+        let e = match self.pending.borrow_mut().pop_front() {
+            Some(e) => Some(e),
+            None => self.conn.poll_for_event().ok().flatten(),
+        };
+        if let Some(Event::ConfigureNotify(c)) = &e {
+            if c.window == self.root {
+                self.root_size.set(Some((std::time::Instant::now(), (c.width as i32, c.height as i32))));
+                self.primary.set(None);
+            }
         }
-        self.conn.poll_for_event().ok().flatten()
+        e
     }
 
     /// Wait up to `timeout_ms` (-1 forever) for the connection to be readable.

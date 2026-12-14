@@ -518,6 +518,8 @@ impl Cx {
 
     /// A waker for `win`, to redraw it from another thread.
     pub fn waker(&self, win: WinId) -> crate::x::Waker {
+        // The window must exist on the server before another connection sends to it.
+        self.x.flush();
         crate::x::Waker::new(win, self.x.atoms._NEOOS9_WAKE)
     }
 

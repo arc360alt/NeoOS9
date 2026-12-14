@@ -918,7 +918,7 @@ impl App for Media {
     }
 
     fn menus(&mut self, win: WinId) -> Vec<Menu> {
-        let file = Menu::new("File", vec![MenuItem::new("m.open", "Open…").key("O"), MenuItem::sep(), MenuItem::new("file.close", "Close").key("W"), MenuItem::new("app.quit", "Quit").key("Q")]);
+        let file = Menu::new("File", vec![MenuItem::new("m.open", "Open…").key("O"), MenuItem::sep(), MenuItem::new("m.print", "Print…").key("P").enabled(self.idx(win).map(|i| matches!(self.docs[i].body, Body::Pic(_))).unwrap_or(false)), MenuItem::sep(), MenuItem::new("file.close", "Close").key("W"), MenuItem::new("app.quit", "Quit").key("Q")]);
         let help = super::help_menu("Media Player");
         let Some(d) = self.idx(win).map(|i| &self.docs[i]) else { return vec![file, help] };
         let full = MenuItem::new("m.full", if d.full { "Exit Full Screen" } else { "Full Screen" }).key("F");
@@ -970,6 +970,13 @@ impl App for Media {
 
     fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
         match id {
+            "m.print" => {
+                if let Some(i) = self.idx(win) {
+                    let p = self.docs[i].path.clone();
+                    crate::printing::print_file(&p, &p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                }
+                return;
+            }
             "m.open" => {
                 let dir = self.idx(win).and_then(|i| self.docs[i].path.parent().map(Path::to_path_buf)).or_else(dirs_movies);
                 cx.ask_open(Some(win), "open", dir);

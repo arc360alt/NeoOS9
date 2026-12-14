@@ -103,3 +103,16 @@ pub fn run_cmd(cmd: &str, args: &[&str]) -> Result<(), String> {
         Err(e) => Err(e.to_string()),
     }
 }
+
+/// Show a plain notification (through the notification server).
+pub fn notify(app: &str, icon: &str, summary: &str, body: &str) {
+    let Ok(conn) = zbus::blocking::Connection::session() else { return };
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value> = std::collections::HashMap::new();
+    let _ = conn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(app, 0u32, icon, summary, body, Vec::<&str>::new(), hints, -1i32),
+    );
+}

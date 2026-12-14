@@ -47,6 +47,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "panel:controlstrip", name: "Control Strip", icon: "control-panels", kind: Kind::Panel, about: "The strip of quick settings and the system tray." },
     Builtin { id: "panel:defaultapps", name: "Default Apps", icon: "sf-application-support", kind: Kind::Panel, about: "The programs that open web pages, folders, text, pictures, movies and music." },
     Builtin { id: "panel:softwareupdate", name: "Software Update", icon: "sf-software-components", kind: Kind::Panel, about: "Keep NeoOS up to date with new versions from GitHub." },
+    Builtin { id: "panel:bluetooth", name: "Bluetooth", icon: "ext-bluetooth", kind: Kind::Panel, about: "Pair and connect Bluetooth devices." },
+    Builtin { id: "panel:printers", name: "Printers", icon: "printer", kind: Kind::Panel, about: "Choose your default printer and add printers." },
+    Builtin { id: "panel:extensions", name: "Extensions Manager", icon: "sf-extensions", kind: Kind::Panel, about: "Turn parts of NeoOS and startup programs on or off." },
     Builtin { id: "panel:menu", name: "NeoOS Menu Options", icon: "cp-zacmenu", kind: Kind::Panel, about: "Items in the NeoOS menu." },
 ];
 
@@ -98,7 +101,7 @@ fn try_cmds(cmds: &[&[&str]]) -> Result<(), String> {
 
 /// Power actions run in their own process (`neoos9 power …`) so a slow or
 /// password-asking command never holds up the menu bar or Seeker.
-fn spawn_power(action: &str) -> Result<(), String> {
+pub fn spawn_power(action: &str) -> Result<(), String> {
     let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
     xdg::spawn(&[exe, "power".into(), action.into()], None).map_err(|e| e.to_string())
 }
