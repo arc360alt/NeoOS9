@@ -233,15 +233,72 @@ elif ! sudo install -Dm644 /tmp/neoos9.desktop.$$ /usr/share/xsessions/neoos9.de
 fi
 rm -f /tmp/neoos9.desktop.$$
 
-# The NeoOS login screen (SDDM), made the default.
-if [ "$LOGIN_SCREEN" = 1 ] && command -v sddm >/dev/null 2>&1; then
-    echo "Installing the NeoOS login screen…"
-    if $SUDO "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 2>/dev/null \
-        || sudo "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9; then
-        sudo mkdir -p /etc/sddm.conf.d && printf '[Theme]\nCurrent=neoos9\n' | sudo tee /etc/sddm.conf.d/zz-neoos9.conf >/dev/null \
-            || echo "(Could not make it SDDM's theme; set Current=neoos9 under [Theme] in /etc/sddm.conf.)"
+# The NeoOS login screen. It's an SDDM theme, so SDDM becomes the login
+# manager (instead of LightDM, GDM, ly…), after asking.
+current_dm() {
+    if [ -L /etc/systemd/system/display-manager.service ]; then
+        basename "$(readlink /etc/systemd/system/display-manager.service)" .service
+    elif [ -d /var/service ]; then
+        for d in sddm lightdm gdm lxdm ly xdm slim; do
+            [ -e "/var/service/$d" ] && { echo "$d"; return; }
+        done
     fi
-fi
+}
+
+install_sddm() {
+    if command -v pacman >/dev/null 2>&1; then sudo pacman -S --needed --noconfirm sddm qt6-declarative
+    elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y sddm qml6-module-qtquick
+    elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y sddm
+    elif command -v xbps-install >/dev/null 2>&1; then sudo xbps-install -Sy sddm
+    elif command -v zypper >/dev/null 2>&1; then sudo zypper --non-interactive install sddm
+    else return 1
+    fi
+}
+
+setup_login_screen() {
+    DM=$(current_dm)
+    if [ "$DM" != sddm ]; then
+        if [ -n "$DM" ]; then
+            echo "Your login screen is $DM. The NeoOS login screen needs SDDM in its place"
+            echo "(your other desktops, like Cinnamon, stay on it as choices)."
+        else
+            echo "The NeoOS login screen needs SDDM as the login manager."
+        fi
+        ANSWER=y
+        if [ -t 0 ]; then
+            printf "Switch to the NeoOS login screen? [Y/n] "
+            read -r ANSWER || ANSWER=n
+        fi
+        case "$ANSWER" in [nN]*) echo "(Keeping $DM. Run ./install.sh again to switch later.)"; return 0 ;; esac
+    fi
+    if ! command -v sddm >/dev/null 2>&1; then
+        echo "Installing SDDM…"
+        install_sddm || { echo "(Could not install SDDM; install it and run ./install.sh again.)"; return 0; }
+    fi
+    echo "Installing the NeoOS login screen…"
+    sudo "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 || { echo "(Could not write the login screen.)"; return 0; }
+    sudo mkdir -p /etc/sddm.conf.d
+    printf '[Theme]\nCurrent=neoos9\n' | sudo tee /etc/sddm.conf.d/zz-neoos9.conf >/dev/null
+    # /etc/sddm.conf is read last and would win.
+    if [ -f /etc/sddm.conf ] && grep -q '^Current=' /etc/sddm.conf; then
+        sudo sed -i 's/^Current=.*/Current=neoos9/' /etc/sddm.conf
+    fi
+    if [ "$DM" != sddm ]; then
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            [ -n "$DM" ] && sudo systemctl disable "$DM" 2>/dev/null || true
+            sudo systemctl enable sddm && SWITCHED=1
+        elif [ -d /var/service ] && [ -d /etc/sv/sddm ]; then
+            [ -n "$DM" ] && sudo rm -f "/var/service/$DM"
+            sudo ln -sf /etc/sv/sddm /var/service/ && SWITCHED=1
+        else
+            echo "(Turn on the sddm service and turn off $DM yourself to use the NeoOS login screen.)"
+        fi
+        [ "$SWITCHED" = 1 ] && echo "The NeoOS login screen will appear the next time you restart."
+    else
+        echo "The NeoOS login screen is set (you'll see it next time you log out)."
+    fi
+}
+[ "$LOGIN_SCREEN" = 1 ] && setup_login_screen
 # A fresh install replaces any build waiting from Software Update.
 rm -rf "$HOME/.local/share/neoos9/update"
 
