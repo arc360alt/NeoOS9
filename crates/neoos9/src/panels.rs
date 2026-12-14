@@ -77,6 +77,8 @@ pub struct Panel {
     dbl_flash: Option<std::time::Instant>,
     // Monitors
     outputs: Vec<XrandrOutput>,
+    /// Some(on) when the display driver can prevent tearing.
+    tear_free: Option<bool>,
     out_sel: usize,
     mode_sel: usize,
     rate_sel: usize,
@@ -133,6 +135,7 @@ pub fn run(args: Vec<String>) {
             term_shell: TextBuf::new(s.str_or("terminal-shell", "")),
             dbl_flash: None,
             outputs: vec![],
+            tear_free: None,
             out_sel: 0,
             mode_sel: 0,
             rate_sel: 0,
@@ -356,6 +359,8 @@ impl Panel {
             }
             Kind::Monitors => {
                 self.outputs = parse_xrandr();
+                let tf = crate::session::tear_free_outputs();
+                self.tear_free = (!tf.is_empty()).then(|| tf.iter().all(|(_, v)| v == "on"));
                 self.select_output(0);
             }
             Kind::Startup => {
@@ -904,9 +909,19 @@ impl Panel {
             self.outputs = parse_xrandr();
             self.select_output(self.out_sel.min(self.outputs.len().saturating_sub(1)));
         }
+        match self.tear_free {
+            Some(mut on) => {
+                if ui.checkbox(16, 204, "Prevent screen tearing when windows move", &mut on) {
+                    self.tear_free = Some(on);
+                    change_settings(ui.cx, |s| s.set("tear-free", if on { "1" } else { "0" }));
+                    std::thread::spawn(crate::session::apply_tear_free);
+                }
+            }
+            None => ui.small(16, 214, "Tear-free drawing isn't available with this display driver."),
+        }
         let lines = font::views().wrap(&self.status, w - 32);
-        for (i, l) in lines.iter().enumerate().take(4) {
-            ui.small(16, 214 + i as i32 * 13, l);
+        for (i, l) in lines.iter().enumerate().take(3) {
+            ui.small(16, 236 + i as i32 * 13, l);
         }
         ui.small(16, ui.h - 12, "Interface size is in Appearance ▸ Options.");
     }

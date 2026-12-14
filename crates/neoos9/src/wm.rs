@@ -214,6 +214,10 @@ impl Wm {
     }
 
     fn update_monitors(&mut self) {
+        // A display that was just plugged in starts with tearing allowed.
+        if neoui::xdg::which("xrandr").is_some() {
+            std::thread::spawn(crate::session::apply_tear_free);
+        }
         self.monitors.clear();
         if let Some(r) = self.x.conn.randr_get_monitors(self.x.root, true).ok().and_then(|c| c.reply().ok()) {
             for m in r.monitors {

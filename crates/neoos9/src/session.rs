@@ -21,6 +21,38 @@ fn start(name: &str) -> Option<Child> {
     Command::new(exe()).arg(name).stdin(Stdio::null()).spawn().map_err(|e| eprintln!("neoos9 session: cannot start {name}: {e}")).ok()
 }
 
+/// Displays whose X driver can sync drawing to the screen refresh (the
+/// "TearFree" RandR property of the amdgpu, radeon and newer modesetting
+/// drivers), with their current value.
+pub fn tear_free_outputs() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("xrandr").arg("--prop").stderr(Stdio::null()).output() else { return vec![] };
+    let mut v = vec![];
+    let mut cur: Option<String> = None;
+    for l in String::from_utf8_lossy(&out.stdout).lines() {
+        if !l.starts_with(char::is_whitespace) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            cur = (f.len() >= 2 && f[1] == "connected").then(|| f[0].to_string());
+        } else if let (Some(o), Some(val)) = (&cur, l.trim().strip_prefix("TearFree:")) {
+            v.push((o.clone(), val.trim().to_string()));
+        }
+    }
+    v
+}
+
+/// Turn tear-free drawing on (or back to the driver's default) on every
+/// display that supports it; only outputs that need changing are touched.
+/// The "tear-free" setting, on unless turned off in Monitors.
+pub fn apply_tear_free() {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = BUSY.lock();
+    let want = if platinum::Settings::load().bool_or("tear-free", true) { "on" } else { "auto" };
+    for (o, val) in tear_free_outputs() {
+        if val != want {
+            let _ = Command::new("xrandr").args(["--output", &o, "--set", "TearFree", want]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
 /// Apply input and power settings the control panels saved.
 pub fn apply_saved_settings() {
     let s = platinum::Settings::load();
@@ -51,6 +83,9 @@ pub fn apply_saved_settings() {
         if let Some(out) = s.get("monitor-output") {
             run(&["xrandr", "--output", out, "--mode", mode]);
         }
+    }
+    if xdg::which("xrandr").is_some() {
+        apply_tear_free();
     }
 }
 

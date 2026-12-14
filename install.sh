@@ -120,6 +120,30 @@ fi
 
 # Everything NeoOS uses, from the distribution's packages (skip with
 # NEOOS9_NO_DEPS=1). Missing optional pieces only turn features off.
+# AMD graphics: X's generic "modesetting" driver can't stop windows tearing
+# as they move; the amdgpu X driver can (TearFree, which NeoOS turns on).
+# X picks it by itself once it's installed.
+amd_x_driver() {
+    amd=0
+    for d in /sys/class/drm/card*/device/driver; do
+        [ "$(basename "$(readlink "$d" 2>/dev/null)")" = amdgpu ] && amd=1
+    done
+    [ "$amd" = 1 ] || return 0
+    echo "AMD graphics found: installing the AMD X driver (for tear-free windows)…"
+    if command -v pacman >/dev/null 2>&1; then
+        $PSUDO pacman -S --needed --noconfirm xf86-video-amdgpu
+    elif command -v apt-get >/dev/null 2>&1; then
+        $PSUDO apt-get install -y xserver-xorg-video-amdgpu
+    elif command -v dnf >/dev/null 2>&1; then
+        $PSUDO dnf install -y xorg-x11-drv-amdgpu
+    elif command -v xbps-install >/dev/null 2>&1; then
+        $PSUDO xbps-install -y xf86-video-amdgpu
+    elif command -v zypper >/dev/null 2>&1; then
+        $PSUDO zypper --non-interactive install xf86-video-amdgpu
+    fi || echo "(The AMD X driver could not be installed.)"
+    echo "(It's used from the next time you log in.)"
+}
+
 install_deps() {
     [ "$DEPS" = 1 ] || return 0
     PSUDO=""
@@ -155,6 +179,7 @@ install_deps() {
     else
         echo "(Unknown package manager: install Rust, WebKitGTK 4.1, xrandr, NetworkManager, playerctl, ffmpeg and udisks2 yourself.)"
     fi
+    amd_x_driver
     # Turn on the services that need it (systemd; other inits: by hand).
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         $PSUDO systemctl enable NetworkManager >/dev/null 2>&1 || true
