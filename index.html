@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeoOS 9 — a Mac OS 9 style desktop for Linux</title>
+<meta name="description" content="NeoOS 9 is a Platinum-style desktop environment for Linux (X11), written in Rust. Install it with one command.">
+<link rel="icon" type="image/png" href="img/logo-32.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- The menu bar -->
+<header class="menubar">
+  <nav class="menus" aria-label="Sections">
+    <a class="menu-logo" href="#welcome" data-open="welcome" title="NeoOS 9"><img src="img/logo-16.png" alt="NeoOS 9" width="16" height="16"></a>
+    <a href="#install" data-open="install">Install</a>
+    <a href="#features" data-open="features">Features</a>
+    <a href="#screenshot" data-open="screenshot">Screenshot</a>
+    <a href="#more" data-open="more">Help</a>
+    <a href="https://github.com/arc360alt/NeoOS9">GitHub</a>
+  </nav>
+  <div class="menu-right">
+    <span class="clock" id="clock"></span>
+    <span class="grip" aria-hidden="true"></span>
+    <span class="app"><img src="img/logo-16.png" alt="" width="16" height="16"> NeoOS 9</span>
+  </div>
+</header>
+
+<main class="desktop">
+
+  <!-- Welcome -->
+  <section class="win" id="welcome" aria-labelledby="welcome-title">
+    <div class="titlebar"><button class="closebox" aria-label="Close"></button><h2 id="welcome-title">Welcome to NeoOS 9</h2><button class="shadebox" aria-label="Collapse"></button></div>
+    <div class="body hero">
+      <img class="hero-logo" src="img/logo-128.png" alt="The NeoOS planet logo" width="128" height="128">
+      <div>
+        <h1>NeoOS 9</h1>
+        <p class="lead">The Mac OS 9 Platinum desktop, rebuilt for Linux.</p>
+        <p>A complete desktop environment for X11, written in Rust: window manager, menu bar, Control Strip, the Seeker file browser, control panels, a web browser and a dozen classic accessories. It all looks and feels like 1999, and it runs your normal Linux apps.</p>
+        <div class="buttons">
+          <a class="btn default" href="#install" data-open="install">Install NeoOS 9</a>
+          <a class="btn" href="https://github.com/arc360alt/NeoOS9">View on GitHub</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Install -->
+  <section class="win" id="install" aria-labelledby="install-title">
+    <div class="titlebar"><button class="closebox" aria-label="Close"></button><h2 id="install-title">Install NeoOS 9</h2><button class="shadebox" aria-label="Collapse"></button></div>
+    <div class="body">
+      <div class="tabs" role="tablist" aria-label="Install methods">
+        <button class="tab" role="tab" id="tab-simple" aria-controls="pane-simple" aria-selected="true">Simple Install</button>
+        <button class="tab" role="tab" id="tab-advanced" aria-controls="pane-advanced" aria-selected="false" tabindex="-1">Advanced Install</button>
+      </div>
+
+      <div class="pane" role="tabpanel" id="pane-simple" aria-labelledby="tab-simple">
+        <div class="pane-head">
+          <img src="img/logo-64.png" alt="" width="64" height="64">
+          <div>
+            <h3>The NeoOS 9 Installer</h3>
+            <p>A Mac OS 9 style installer that runs in the desktop you use now. It explains what it'll do, asks for your password in a proper dialog, and shows a progress bar while it builds and installs NeoOS. The technical output is tucked away under <em>Show Details</em>.</p>
+          </div>
+        </div>
+
+        <p class="label">Run this in a terminal:</p>
+        <div class="code"><code id="cmd-simple">curl -fLo neoos9-installer https://github.com/arc360alt/NeoOS9/releases/latest/download/neoos9-installer-linux-x86_64 &amp;&amp; chmod +x neoos9-installer &amp;&amp; ./neoos9-installer</code><button class="btn small copy" data-copy="cmd-simple">Copy</button></div>
+
+        <div class="download">
+          <a class="btn default" id="download" href="https://github.com/arc360alt/NeoOS9/releases/latest/download/neoos9-installer-linux-x86_64">Download the Installer</a>
+          <span class="release" id="release">Linux · x86_64 · latest release</span>
+        </div>
+        <p class="note">Downloaded it with the button? Make it runnable first: right-click it ▸ Properties ▸ Allow executing as a program, or <code>chmod +x neoos9-installer-linux-x86_64</code>.</p>
+        <p class="note">If NeoOS 9 is already installed, the installer sends you to <strong>Software Update</strong> instead, which keeps NeoOS up to date by itself.</p>
+      </div>
+
+      <div class="pane" role="tabpanel" id="pane-advanced" aria-labelledby="tab-advanced" hidden>
+        <div class="pane-head">
+          <img src="img/app-terminal.png" alt="" width="32" height="32">
+          <div>
+            <h3>The install script</h3>
+            <p>Download <code>install.sh</code> and run it. It fetches the source, installs the packages NeoOS needs from your distribution, builds everything with Cargo and installs it. You'll be asked for your password with <code>sudo</code>.</p>
+          </div>
+        </div>
+
+        <p class="label">Run this in a terminal:</p>
+        <div class="code"><code id="cmd-adv">wget https://raw.githubusercontent.com/arc360alt/NeoOS9/main/install.sh &amp;&amp; sh install.sh</code><button class="btn small copy" data-copy="cmd-adv">Copy</button></div>
+
+        <fieldset class="group">
+          <legend>Useful options</legend>
+          <table class="opts">
+            <tr><td><code>sh install.sh --user</code></td><td>Install just for you, into <code>~/.local</code></td></tr>
+            <tr><td><code>sh install.sh --no-login-screen</code></td><td>Keep your current login screen</td></tr>
+            <tr><td><code>sh install.sh --no-sounds</code></td><td>Skip downloading the Platinum sound track</td></tr>
+            <tr><td><code>sh install.sh --no-deps</code></td><td>Don't install distribution packages</td></tr>
+            <tr><td><code>sh install.sh -u</code></td><td>Update: get the newest version, rebuild and restart the desktop</td></tr>
+            <tr><td><code>sh install.sh --uninstall</code></td><td>Remove NeoOS 9 (your settings are kept)</td></tr>
+            <tr><td><code>sh install.sh -h</code></td><td>Every option</td></tr>
+          </table>
+        </fieldset>
+
+        <p class="label">Or from a clone of the repository:</p>
+        <div class="code"><code id="cmd-git">git clone https://github.com/arc360alt/NeoOS9.git &amp;&amp; cd NeoOS9 &amp;&amp; ./install.sh</code><button class="btn small copy" data-copy="cmd-git">Copy</button></div>
+      </div>
+
+      <p class="after">When it's done, log out and pick <strong>NeoOS 9</strong> on the login screen. (Using <code>startx</code>? Put <code>exec neoos9 session</code> in <code>~/.xinitrc</code>.)</p>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section class="win" id="features" aria-labelledby="features-title">
+    <div class="titlebar"><button class="closebox" aria-label="Close"></button><h2 id="features-title">Features</h2><button class="shadebox" aria-label="Collapse"></button></div>
+    <div class="infobar">12 items</div>
+    <div class="body white">
+      <ul class="features">
+        <li><img src="img/system-folder.png" alt="" width="32" height="32"><div><h3>Window manager</h3><p>Platinum frames with close, zoom and collapse boxes, window shading, Alt-Tab and full EWMH support, so ordinary Linux apps behave.</p></div></li>
+        <li><img src="img/logo-32.png" alt="" width="32" height="32"><div><h3>Menu bar</h3><p>The NeoOS menu with every installed app sorted into folders, each app's own menus, the clock, the system tray and the Application menu.</p></div></li>
+        <li><img src="img/control-panels.png" alt="" width="32" height="32"><div><h3>Control Strip</h3><p>Volume, media, monitors, network, battery and Log Out at the bottom of the screen. Tuck it away or drag it to the other side.</p></div></li>
+        <li><img src="img/home-folder.png" alt="" width="32" height="32"><div><h3>Seeker</h3><p>The desktop and file browser: spatial folders, icon and list views, drag and drop, Get Info, Find, Trash, and mounting USB drives.</p></div></li>
+        <li><img src="img/channel-internet.png" alt="" width="32" height="32"><div><h3>Voyager</h3><p>A web browser in the style of the late-90s browsers, with a modern WebKit engine underneath.</p></div></li>
+        <li><img src="img/cp-appearance.png" alt="" width="32" height="32"><div><h3>Control Panels</h3><p>Appearance, Monitors, Sound, Keyboard, Mouse, Date &amp; Time, Network, Energy Saver, Startup Items and more.</p></div></li>
+        <li><img src="img/app-media.png" alt="" width="32" height="32"><div><h3>Accessories</h3><p>Media Player, Terminal, Scribe, Calculator, Note Pad, Stickies, Puzzle, Key Caps, Alarm Clock and System Profiler.</p></div></li>
+        <li><img src="img/doc-image.png" alt="" width="32" height="32"><div><h3>Screenshots</h3><p>Super + Shift + S: drag out a region or click a window. It's saved and copied to the clipboard.</p></div></li>
+        <li><img src="img/clipping.png" alt="" width="32" height="32"><div><h3>Notifications</h3><p>A built-in notification server, so every app's notifications appear as Platinum panels. Volume and brightness keys get on-screen displays.</p></div></li>
+        <li><img src="img/cp-users.png" alt="" width="32" height="32"><div><h3>Login screen</h3><p>A Mac OS 9 style login screen for SDDM, with a real session menu.</p></div></li>
+        <li><img src="img/sf-favorites.png" alt="" width="32" height="32"><div><h3>Software Update</h3><p>NeoOS checks GitHub for new versions while you work, builds them in the background and installs them when you log out.</p></div></li>
+        <li><img src="img/doc-text.png" alt="" width="32" height="32"><div><h3>Fits in everywhere</h3><p>A matching GTK theme, fractional interface scaling from 1× to 3×, accent colours, desktop patterns and the Platinum sounds.</p></div></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Screenshot -->
+  <section class="win" id="screenshot" aria-labelledby="screenshot-title">
+    <div class="titlebar"><button class="closebox" aria-label="Close"></button><h2 id="screenshot-title">Screenshot</h2><button class="shadebox" aria-label="Collapse"></button></div>
+    <div class="body white shot">
+      <img src="img/screenshot.png" alt="The NeoOS 9 desktop with a Seeker window, the Calculator and the Appearance control panel" width="1024" height="700" loading="lazy">
+    </div>
+  </section>
+
+  <!-- More -->
+  <section class="win" id="more" aria-labelledby="more-title">
+    <div class="titlebar"><button class="closebox" aria-label="Close"></button><h2 id="more-title">Requirements &amp; Help</h2><button class="shadebox" aria-label="Collapse"></button></div>
+    <div class="body">
+      <div class="cols">
+        <fieldset class="group">
+          <legend>You'll need</legend>
+          <ul class="plain">
+            <li>Linux with an X11 session (not Wayland)</li>
+            <li>An internet connection (NeoOS is built on your computer as it installs, which takes a few minutes)</li>
+            <li>An administrator password</li>
+            <li>For the Installer download: a 64-bit PC (x86_64)</li>
+          </ul>
+        </fieldset>
+        <fieldset class="group">
+          <legend>Distributions</legend>
+          <p>The installer sets up everything it needs automatically on:</p>
+          <ul class="plain">
+            <li>Arch Linux and friends (pacman)</li>
+            <li>Debian, Ubuntu, Mint (apt)</li>
+            <li>Fedora (dnf)</li>
+            <li>Void Linux (xbps)</li>
+            <li>openSUSE (zypper)</li>
+          </ul>
+        </fieldset>
+      </div>
+      <fieldset class="group">
+        <legend>Questions</legend>
+        <dl class="faq">
+          <dt>Does it replace my current desktop?</dt>
+          <dd>No. NeoOS 9 is added alongside it. Pick your session on the login screen.</dd>
+          <dt>How do I update?</dt>
+          <dd>You don't have to: Software Update does it in the background. To update right away, open Control Panels ▸ Software Update and click Update Now, or run <code>sh install.sh -u</code>.</dd>
+          <dt>How do I uninstall it?</dt>
+          <dd>Run <code>sh install.sh --uninstall</code>. Your settings are kept in <code>~/.config/neoos9</code>.</dd>
+          <dt>Something went wrong.</dt>
+          <dd>Open an issue on <a href="https://github.com/arc360alt/NeoOS9/issues">GitHub</a> with the output from <em>Show Details</em> (or the terminal).</dd>
+        </dl>
+      </fieldset>
+    </div>
+  </section>
+
+  <footer class="strip" aria-label="Links">
+    <span class="strip-box" aria-hidden="true"></span>
+    <a class="strip-mod" href="https://github.com/arc360alt/NeoOS9"><img src="img/folder.png" alt="" width="16" height="16">Source</a>
+    <a class="strip-mod" href="https://github.com/arc360alt/NeoOS9/releases"><img src="img/applications-folder.png" alt="" width="16" height="16">Releases</a>
+    <a class="strip-mod" href="https://github.com/arc360alt/NeoOS9/issues"><img src="img/cp-keychain.png" alt="" width="16" height="16">Issues</a>
+    <span class="strip-text">NeoOS 9 · GPL-3 · Not affiliated with Apple</span>
+    <span class="strip-tab" aria-hidden="true"></span>
+  </footer>
+</main>
+
+<script src="script.js"></script>
+</body>
+</html>
