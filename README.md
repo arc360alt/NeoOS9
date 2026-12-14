@@ -24,7 +24,21 @@ and Snap) appear in the NeoOS menu and in the Applications folder.
 
 ## Install
 
-You need Rust (`cargo`) and an X11 session. The only runtime tools are
+The easy way is the graphical installer, a Mac OS 9 style window that runs
+in whatever desktop you use now:
+
+```sh
+cargo run --release -p neoos9-installer
+```
+
+It explains what will be installed and lets you pick the options. It asks
+for your password in a Platinum dialog, then builds and installs with a
+progress bar; the full output is under **Show Details**. If NeoOS 9 is
+already installed it sends you to Software Update instead (pass
+`--reinstall` to install anyway). Run on its own, outside the repository, it
+downloads NeoOS from GitHub first.
+
+Or use the script directly. You need Rust (`cargo`) and an X11 session. The only runtime tools are
 optional: `xrandr`, `xset`, `pactl` or `amixer`, `loginctl` for power
 actions, `ffmpeg` (with `ffprobe`) for the Media Player's movies and music,
 `udisksctl` (udisks2) or `gio` to mount drives, and `sudo` for Open as
@@ -175,6 +189,7 @@ the Platinum look. Set `allow-compositor=1` in settings.conf to keep yours.
 
 * `crates/platinum`: drawing, fonts, icons, the theme and every Platinum control
 * `crates/neoui`: the toolkit (X11 windows, immediate-mode UI, menus, dialogs, drag and drop, freedesktop integration)
+* `installer`: the graphical installer (`neoos9-installer`)
 * `crates/neoos9`: one program holding the session, window manager, menu bar, Seeker, apps and control panels
 
 ## Licence

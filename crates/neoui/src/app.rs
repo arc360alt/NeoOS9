@@ -48,6 +48,9 @@ pub struct WindowSpec {
     /// Ctrl keys go to the app (a terminal): menu shortcuts then need
     /// Ctrl+Shift, or the Super key.
     pub raw_ctrl: bool,
+    /// No window manager decorations: the app draws its own Platinum
+    /// frame (the installer, on other desktops).
+    pub frameless: bool,
 }
 
 impl WindowSpec {
@@ -66,7 +69,12 @@ impl WindowSpec {
             bg: platinum::gray(0xD),
             icon: None,
             raw_ctrl: false,
+            frameless: false,
         }
+    }
+    pub fn frameless(mut self) -> Self {
+        self.frameless = true;
+        self
     }
     pub fn raw_ctrl(mut self) -> Self {
         self.raw_ctrl = true;
@@ -283,6 +291,10 @@ impl Cx {
         };
         if !icons.is_empty() {
             x.set_window_icon(win, &icons);
+        }
+        if spec.frameless {
+            // _MOTIF_WM_HINTS: flags = decorations, decorations = none.
+            let _ = x.conn.change_property32(PropMode::REPLACE, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]);
         }
         if spec.kind == WinKind::Dock {
             // Reserve the top strip.

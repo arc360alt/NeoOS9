@@ -1098,6 +1098,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neoos9-installer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "neoui",
+ "platinum",
+ "x11rb",
+]
+
+[[package]]
 name = "neoui"
 version = "0.1.0"
 dependencies = [

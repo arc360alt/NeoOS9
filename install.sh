@@ -34,6 +34,8 @@ HELP
 }
 
 PREFIX=${PREFIX:-/usr/local}
+# How to run things as root ("$SUDOCMD -A" from the graphical installer).
+SUDOCMD=${NEOOS9_SUDO:-sudo}
 UPDATE=0
 DEPS=default
 DEPS_ONLY=0
@@ -67,7 +69,7 @@ done
 SUDO=""
 mkdir -p "$PREFIX" 2>/dev/null || true
 if [ ! -w "$PREFIX" ] && [ "$(id -u)" != 0 ]; then
-    SUDO=sudo
+    SUDO=$SUDOCMD
 fi
 
 APPS="scribe calculator notepad stickies puzzle keycaps clock launcher sysinfo"
@@ -97,8 +99,8 @@ case "$ACTION" in
         $SUDO rm -f "$PREFIX/bin/neoos9" "$PREFIX/bin/neoos9-webview"
         $SUDO rm -rf "$PREFIX/share/neoos9" "$PREFIX/share/themes/NeoOS9" "$PREFIX/share/icons/NeoOS9"
         for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
-        sudo rm -f /usr/share/xsessions/neoos9.desktop /usr/share/xdg-desktop-portal/portals/neoos9.portal
-        sudo rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
+        $SUDOCMD rm -f /usr/share/xsessions/neoos9.desktop /usr/share/xdg-desktop-portal/portals/neoos9.portal
+        $SUDOCMD rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
         rm -rf "$HOME/.local/share/neoos9/update"
         echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
         exit 0 ;;
@@ -121,7 +123,7 @@ fi
 install_deps() {
     [ "$DEPS" = 1 ] || return 0
     PSUDO=""
-    [ "$(id -u)" != 0 ] && PSUDO=sudo
+    [ "$(id -u)" != 0 ] && PSUDO=$SUDOCMD
     echo "Installing the programs NeoOS 9 needs…"
     if command -v pacman >/dev/null 2>&1; then
         $PSUDO pacman -S --needed --noconfirm base-devel git rust pkgconf gtk3 webkit2gtk-4.1 \
@@ -219,7 +221,7 @@ entry seeker "Seeker" "Browse files and folders"
 printf '[portal]\nDBusName=org.freedesktop.impl.portal.desktop.neoos9\nInterfaces=org.freedesktop.impl.portal.FileChooser\nUseIn=NeoOS9\n' > /tmp/neoos9.portal.$$
 if [ "$(id -u)" = 0 ]; then
     install -Dm644 /tmp/neoos9.portal.$$ /usr/share/xdg-desktop-portal/portals/neoos9.portal
-elif ! sudo install -Dm644 /tmp/neoos9.portal.$$ /usr/share/xdg-desktop-portal/portals/neoos9.portal; then
+elif ! $SUDOCMD install -Dm644 /tmp/neoos9.portal.$$ /usr/share/xdg-desktop-portal/portals/neoos9.portal; then
     echo "(Could not register the file chooser portal; other programs will use their own Open dialogs.)"
 fi
 rm -f /tmp/neoos9.portal.$$
@@ -228,7 +230,7 @@ rm -f /tmp/neoos9.portal.$$
 sed "s|^Exec=.*|Exec=$PREFIX/bin/neoos9 session|" session/neoos9.desktop > /tmp/neoos9.desktop.$$
 if [ "$(id -u)" = 0 ]; then
     install -Dm644 /tmp/neoos9.desktop.$$ /usr/share/xsessions/neoos9.desktop
-elif ! sudo install -Dm644 /tmp/neoos9.desktop.$$ /usr/share/xsessions/neoos9.desktop; then
+elif ! $SUDOCMD install -Dm644 /tmp/neoos9.desktop.$$ /usr/share/xsessions/neoos9.desktop; then
     echo "(Could not add the login screen entry; copy session/neoos9.desktop to /usr/share/xsessions yourself.)"
 fi
 rm -f /tmp/neoos9.desktop.$$
@@ -246,11 +248,11 @@ current_dm() {
 }
 
 install_sddm() {
-    if command -v pacman >/dev/null 2>&1; then sudo pacman -S --needed --noconfirm sddm qt6-declarative
-    elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y sddm qml6-module-qtquick
-    elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y sddm
-    elif command -v xbps-install >/dev/null 2>&1; then sudo xbps-install -Sy sddm
-    elif command -v zypper >/dev/null 2>&1; then sudo zypper --non-interactive install sddm
+    if command -v pacman >/dev/null 2>&1; then $SUDOCMD pacman -S --needed --noconfirm sddm qt6-declarative
+    elif command -v apt-get >/dev/null 2>&1; then $SUDOCMD apt-get install -y sddm qml6-module-qtquick
+    elif command -v dnf >/dev/null 2>&1; then $SUDOCMD dnf install -y sddm
+    elif command -v xbps-install >/dev/null 2>&1; then $SUDOCMD xbps-install -Sy sddm
+    elif command -v zypper >/dev/null 2>&1; then $SUDOCMD zypper --non-interactive install sddm
     else return 1
     fi
 }
@@ -276,20 +278,20 @@ setup_login_screen() {
         install_sddm || { echo "(Could not install SDDM; install it and run ./install.sh again.)"; return 0; }
     fi
     echo "Installing the NeoOS login screen…"
-    sudo "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 || { echo "(Could not write the login screen.)"; return 0; }
-    sudo mkdir -p /etc/sddm.conf.d
-    printf '[Theme]\nCurrent=neoos9\n' | sudo tee /etc/sddm.conf.d/zz-neoos9.conf >/dev/null
+    $SUDOCMD "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 || { echo "(Could not write the login screen.)"; return 0; }
+    $SUDOCMD mkdir -p /etc/sddm.conf.d
+    printf '[Theme]\nCurrent=neoos9\n' | $SUDOCMD tee /etc/sddm.conf.d/zz-neoos9.conf >/dev/null
     # /etc/sddm.conf is read last and would win.
     if [ -f /etc/sddm.conf ] && grep -q '^Current=' /etc/sddm.conf; then
-        sudo sed -i 's/^Current=.*/Current=neoos9/' /etc/sddm.conf
+        $SUDOCMD sed -i 's/^Current=.*/Current=neoos9/' /etc/sddm.conf
     fi
     if [ "$DM" != sddm ]; then
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            [ -n "$DM" ] && sudo systemctl disable "$DM" 2>/dev/null || true
-            sudo systemctl enable sddm && SWITCHED=1
+            [ -n "$DM" ] && $SUDOCMD systemctl disable "$DM" 2>/dev/null || true
+            $SUDOCMD systemctl enable sddm && SWITCHED=1
         elif [ -d /var/service ] && [ -d /etc/sv/sddm ]; then
-            [ -n "$DM" ] && sudo rm -f "/var/service/$DM"
-            sudo ln -sf /etc/sv/sddm /var/service/ && SWITCHED=1
+            [ -n "$DM" ] && $SUDOCMD rm -f "/var/service/$DM"
+            $SUDOCMD ln -sf /etc/sv/sddm /var/service/ && SWITCHED=1
         else
             echo "(Turn on the sddm service and turn off $DM yourself to use the NeoOS login screen.)"
         fi

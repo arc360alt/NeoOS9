@@ -1,0 +1,63 @@
+# Builds the graphical installer and publishes it as a GitHub release
+# whenever a pushed commit changes something in installer/. Changes anywhere
+# else in the repository don't run this.
+name: Installer release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "installer/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: installer-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked -p neoos9-installer
+
+      - name: Package
+        id: pkg
+        run: |
+          short="${GITHUB_SHA::7}"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          mkdir dist
+          cp target/release/neoos9-installer dist/neoos9-installer
+          strip dist/neoos9-installer
+          tar -C dist -czf "dist/neoos9-installer-$short-linux-x86_64.tar.gz" neoos9-installer
+          mv dist/neoos9-installer "dist/neoos9-installer-linux-x86_64"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHORT: ${{ steps.pkg.outputs.short }}
+        run: |
+          gh release create "installer-$SHORT" \
+            --target "$GITHUB_SHA" \
+            --title "NeoOS 9 Installer $SHORT" \
+            --notes "Built from commit $GITHUB_SHA.
+
+          Download \`neoos9-installer-linux-x86_64\`, make it executable and run it:
+
+          \`\`\`sh
+          chmod +x neoos9-installer-linux-x86_64
+          ./neoos9-installer-linux-x86_64
+          \`\`\`
+
+          It downloads NeoOS 9 from GitHub and walks you through installing it (Linux, X11)." \
+            dist/neoos9-installer-linux-x86_64 \
+            "dist/neoos9-installer-$SHORT-linux-x86_64.tar.gz"

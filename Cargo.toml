@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/platinum", "crates/neoui", "crates/neoos9", "crates/neoweb"]
+members = ["crates/platinum", "crates/neoui", "crates/neoos9", "crates/neoweb", "installer"]
 
 [workspace.package]
 version = "0.1.0"

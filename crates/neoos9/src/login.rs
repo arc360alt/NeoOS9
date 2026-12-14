@@ -160,6 +160,20 @@ pub fn write_theme(dir: &Path) -> std::io::Result<()> {
         p.clear(gray(0xD));
         widgets::popup_button(&mut p, Rect::new(0, 0, pw, 20), &n, true, true);
         save(&p, &dir.join(format!("session-{}-down.png", slug(&n))))?;
+        // Its line in the menu, normal and highlighted.
+        save(&text(&n, sys, 0x000000), &dir.join(format!("item-{}.png", slug(&n))))?;
+        save(&text(&n, sys, 0xFFFFFF), &dir.join(format!("item-{}-hi.png", slug(&n))))?;
+    }
+    // The check mark beside the chosen session.
+    for (name, col) in [("check.png", BLACK), ("check-hi.png", WHITE)] {
+        let mut ck = Canvas::new(12, 16);
+        ck.px.iter_mut().for_each(|p| *p = 0);
+        let col = col | 0xFF00_0000;
+        for d in 0..2 {
+            ck.line(2, 8 + d, 4, 10 + d, col);
+            ck.line(4, 10 + d, 9, 4 + d, col);
+        }
+        save(&ck, &dir.join(name))?;
     }
     let mut p = Canvas::new(pw, 20);
     p.clear(gray(0xD));
@@ -180,7 +194,8 @@ pub fn write_theme(dir: &Path) -> std::io::Result<()> {
         .replace("@PY@", &PASS_Y.to_string())
         .replace("@BY@", &BTN_Y.to_string())
         .replace("@BAR@", &bar_h.to_string())
-        .replace("@ML@", &m.left.to_string());
+        .replace("@ML@", &m.left.to_string())
+        .replace("@ACCENT@", &format!("#{:06x}", ac.dark & 0xFFFFFF));
     std::fs::write(dir.join("Main.qml"), qml)?;
     std::fs::write(
         dir.join("metadata.desktop"),
@@ -212,6 +227,7 @@ Rectangle {
     property int sessionIndex: sessionModel.lastIndex >= 0 ? sessionModel.lastIndex : 0
     property bool busy: false
     property bool wrong: false
+    property bool menuOpen: false
     property string font1: "Charcoal, ChicagoFLF, Chicago, Geneva, DejaVu Sans"
 
     function slug(s) { return s.toLowerCase().replace(/[^a-z0-9]/g, "_") }
@@ -303,7 +319,7 @@ Rectangle {
             Image { x: @FX@; y: @PY@ + 30; source: "msg-wrong.png"; smooth: false; visible: root.wrong }
             Image { x: @FX@; y: @PY@ + 30; source: "msg-busy.png"; smooth: false; visible: root.busy }
 
-            // Session popup (click to choose the next one).
+            // Session popup (click it for the menu of sessions).
             Image { x: @ML@ + 16; y: @BY@ - 50; source: "lbl-session.png"; smooth: false }
             Item {
                 id: sessionPopup
@@ -314,7 +330,7 @@ Rectangle {
                     Text { x: 8; y: 3; font.family: root.font1; font.pixelSize: 12; text: root.sessionName(root.sessionIndex, sessionNames.count) }
                 }
                 MouseArea { id: sessionMouse; anchors.fill: parent
-                    onClicked: root.sessionIndex = sessionNames.count > 0 ? (root.sessionIndex + 1) % sessionNames.count : 0 }
+                    onPressed: if (sessionNames.count > 0) root.menuOpen = true }
             }
 
             // Buttons.
@@ -337,6 +353,38 @@ Rectangle {
                 x: @W@ - 1 - @ML@ - 14 - width + 4; y: @BY@ - 4
                 source: loginMouse.pressed ? "btn-login-down.png" : "btn-login.png"; smooth: false
                 MouseArea { id: loginMouse; anchors.fill: parent; onClicked: root.doLogin() }
+            }
+        }
+
+        // The session menu, Mac OS style: it opens over the pop-up button
+        // with the chosen session where the button was.
+        MouseArea { anchors.fill: parent; visible: root.menuOpen; onPressed: root.menuOpen = false }
+        Rectangle {
+            id: sessMenu
+            visible: root.menuOpen
+            property int rowH: 18
+            width: 200
+            height: sessionNames.count * rowH + 2
+            x: win.x + @FX@ - 2
+            y: Math.max(@BAR@ + 2, Math.min(screen.height - height - 4, win.y + @BY@ - 52 + 1 - root.sessionIndex * rowH - 1))
+            color: "#dddddd"
+            border.color: "black"
+            Rectangle { x: 3; y: 3; z: -1; width: parent.width; height: parent.height; color: "#444444" }
+            Column {
+                x: 1; y: 1
+                Repeater {
+                    model: sessionModel
+                    delegate: Item {
+                        width: sessMenu.width - 2; height: sessMenu.rowH
+                        property bool hi: itemMouse.containsMouse
+                        Rectangle { anchors.fill: parent; color: "@ACCENT@"; visible: parent.hi }
+                        Image { x: 3; y: 1; smooth: false; visible: index === root.sessionIndex; source: parent.hi ? "check-hi.png" : "check.png" }
+                        Image { id: itemImg; x: 18; y: 1; smooth: false; source: "item-" + root.slug(model.name) + (parent.hi ? "-hi" : "") + ".png" }
+                        Text { x: 18; y: 2; visible: itemImg.status !== Image.Ready; text: model.name; color: parent.hi ? "white" : "black"; font.family: root.font1; font.pixelSize: 12; font.bold: true }
+                        MouseArea { id: itemMouse; anchors.fill: parent; hoverEnabled: true
+                            onReleased: { root.sessionIndex = index; root.menuOpen = false } }
+                    }
+                }
             }
         }
     }

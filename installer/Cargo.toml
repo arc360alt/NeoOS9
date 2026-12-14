@@ -1,0 +1,16 @@
+[package]
+name = "neoos9-installer"
+description = "The NeoOS 9 Installer: a Platinum window that installs NeoOS 9 on any Linux desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neoos9-installer"
+path = "src/main.rs"
+
+[dependencies]
+platinum = { path = "../crates/platinum" }
+neoui = { path = "../crates/neoui" }
+x11rb.workspace = true
+libc.workspace = true
