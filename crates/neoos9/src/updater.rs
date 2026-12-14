@@ -82,7 +82,7 @@ pub fn have_commit() -> String {
 pub fn exec_newer(args: &[String]) {
     use std::os::unix::process::CommandExt;
     let new = update_dir().join("neoos9");
-    let Ok(me) = std::env::current_exe() else { return };
+    let Ok(me) = neoui::xdg::current_exe() else { return };
     if me == new || !new.is_file() {
         return;
     }
@@ -163,7 +163,7 @@ fn build(commit: &str) -> Result<String, String> {
     } else if !dir.join("neoos9-webview").exists() {
         // Keep Voyager working: the installed web view sits next to the
         // installed neoos9.
-        if let Some(w) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("neoos9-webview"))).filter(|p| p.is_file()) {
+        if let Some(w) = neoui::xdg::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("neoos9-webview"))).filter(|p| p.is_file()) {
             let _ = std::fs::copy(&w, dir.join("neoos9-webview"));
         }
     }

@@ -638,7 +638,7 @@ impl App for Scribe {
             }
             "f.reveal" => {
                 if let Some(p) = i.and_then(|i| self.docs[i].path.clone()) {
-                    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into());
+                    let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into());
                     let _ = neoui::xdg::spawn(&[exe, "seeker".into(), p.to_string_lossy().to_string()], None);
                 }
             }

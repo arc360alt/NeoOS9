@@ -4,6 +4,7 @@ mod admin;
 mod notifyd;
 mod portal;
 mod login;
+mod osd;
 mod screenshot;
 mod updater;
 mod apps;
@@ -20,7 +21,7 @@ mod wm;
 
 fn usage() {
     eprintln!(
-        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n  update        check for and build a new version now (Software Update)\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n  update        check for and build a new version now (Software Update)\n  restart-desktop  run a newly installed version without logging out\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -49,6 +50,8 @@ fn main() {
         "power" => catalog::power_main(rest),
         "update" => updater::update_now(rest),
         "login-theme" => login::run(rest),
+        "osd" => osd::run(rest),
+        "restart-desktop" => session::restart_desktop(),
         "updater" => updater::run_daemon(),
         "screenshot" => screenshot::run(rest),
         "scribe" => apps::scribe::run(rest),
@@ -87,7 +90,7 @@ fn main() {
                 let p = std::path::Path::new(a);
                 if p.is_dir() {
                     if !seeker::deliver(&[std::fs::canonicalize(p).unwrap_or(p.to_path_buf()).to_string_lossy().to_string()]) {
-                        { let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into()); let _ = neoui::xdg::spawn(&[exe, "seeker".into(), a.clone()], None); }
+                        { let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into()); let _ = neoui::xdg::spawn(&[exe, "seeker".into(), a.clone()], None); }
                     }
                 } else {
                     neoui::xdg::open_file(p);

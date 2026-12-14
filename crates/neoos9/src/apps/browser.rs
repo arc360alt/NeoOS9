@@ -330,7 +330,7 @@ pub struct Browser {
 }
 
 fn helper() -> Option<PathBuf> {
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("neoos9-webview")));
+    let here = neoui::xdg::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("neoos9-webview")));
     if let Some(h) = here.filter(|p| p.is_file()) {
         return Some(h);
     }

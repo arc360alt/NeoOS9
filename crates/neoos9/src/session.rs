@@ -14,7 +14,7 @@ struct Part {
 }
 
 fn exe() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into())
+    neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into())
 }
 
 fn start(name: &str) -> Option<Child> {
@@ -206,4 +206,72 @@ pub fn run() {
             let _ = c.wait();
         }
     }
+}
+
+/// Our running NeoOS parts on this display: (pid, part).
+fn running_parts() -> Vec<(i32, String)> {
+    let me = std::process::id() as i32;
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let uid = unsafe { libc::getuid() };
+    let mut v = vec![];
+    let Ok(rd) = std::fs::read_dir("/proc") else { return v };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        if pid == me {
+            continue;
+        }
+        let p = e.path();
+        let owner = std::fs::metadata(&p).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX);
+        if owner != uid {
+            continue;
+        }
+        let cmd: Vec<String> = std::fs::read(p.join("cmdline")).unwrap_or_default().split(|&b| b == 0).map(|s| String::from_utf8_lossy(s).to_string()).collect();
+        let prog = cmd.first().and_then(|c| std::path::Path::new(c).file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
+        if prog != "neoos9" {
+            continue;
+        }
+        let env = std::fs::read(p.join("environ")).unwrap_or_default();
+        let same_display = env.split(|&b| b == 0).any(|kv| kv == format!("DISPLAY={display}").as_bytes());
+        if !same_display {
+            continue;
+        }
+        if let Some(part) = cmd.get(1) {
+            v.push((pid, part.clone()));
+        }
+    }
+    v
+}
+
+/// `neoos9 restart-desktop`: after an update, run the new version without
+/// logging out. The window manager restarts in place (windows stay); the
+/// menu bar, Seeker, notifications and updater are restarted.
+pub fn restart_desktop() {
+    let Ok(x) = neoui::X::connect() else {
+        eprintln!("neoos9 restart-desktop: no NeoOS desktop is running here (DISPLAY is not set)");
+        std::process::exit(1);
+    };
+    if x.get_window_prop(x.root, x.atoms._NET_SUPPORTING_WM_CHECK).is_none() {
+        eprintln!("neoos9 restart-desktop: no NeoOS window manager is running");
+        std::process::exit(1);
+    }
+    x.wm_request(x.root, x.atoms._NEOOS9_WM_CMD, [98, 0, 0, 0, 0]);
+    x.flush();
+    std::thread::sleep(Duration::from_millis(800));
+    const PARTS: [&str; 4] = ["menubar", "seeker", "notifyd", "updater"];
+    for (pid, part) in running_parts() {
+        if PARTS.contains(&part.as_str()) {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    // The session starts them again; if it can't (an old session), we do.
+    std::thread::sleep(Duration::from_millis(2500));
+    let now: Vec<String> = running_parts().into_iter().map(|p| p.1).collect();
+    for part in PARTS {
+        if !now.iter().any(|p| p == part) {
+            let _ = xdg::spawn(&[exe(), part.to_string()], None);
+        }
+    }
+    println!("NeoOS restarted with the new version.");
 }

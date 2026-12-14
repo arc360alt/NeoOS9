@@ -520,7 +520,7 @@ impl Cx {
     }
 
     pub fn launch_self(&self, args: &[&str]) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::xdg::current_exe() {
             let mut argv = vec![exe.to_string_lossy().to_string()];
             argv.extend(args.iter().map(|s| s.to_string()));
             let _ = crate::xdg::spawn(&argv, None);

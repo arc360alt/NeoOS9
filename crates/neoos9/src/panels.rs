@@ -1332,7 +1332,7 @@ impl Panel {
         if ui.button(Rect::new(14, y + 30, 160, 20), "Show Folder in Seeker") {
             let d = crate::menubar::menu_items_dir();
             let _ = std::fs::create_dir_all(&d);
-            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into());
+            let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or("neoos9".into());
             let _ = xdg::spawn(&[exe, "seeker".into(), d.to_string_lossy().to_string()], None);
         }
         ui.small(14, ui.h - 10, "Items appear between Seeker and the Control Panels.");

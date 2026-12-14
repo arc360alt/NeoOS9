@@ -1071,3 +1071,14 @@ pub fn user_dir(name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// This program's path. After an update replaced the file, Linux reports
+/// "/usr/bin/neoos9 (deleted)": use the new file at the same path.
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    let p = std::env::current_exe()?;
+    let s = p.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        Some(orig) => Ok(PathBuf::from(orig)),
+        None => Ok(p),
+    }
+}

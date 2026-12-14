@@ -97,6 +97,8 @@ struct Wm {
     esc_keys: Vec<u8>,
     /// S, for Super+Shift+S (the screenshot tool).
     s_keys: Vec<u8>,
+    /// Volume and brightness keys: keycode -> action.
+    media_keys: Vec<(u8, &'static str)>,
     hidden_classes: Vec<String>,
 }
 
@@ -143,6 +145,7 @@ pub fn run() {
     let f4_keys = km.keycodes_for(0xFFC1);
     let esc_keys = km.keycodes_for(0xFF1B);
     let s_keys = km.keycodes_for(0x73);
+    let media_keys = media_keys(&km);
     drop(km);
     let mut wm = Wm {
         x,
@@ -164,6 +167,7 @@ pub fn run() {
         f4_keys,
         esc_keys,
         s_keys,
+        media_keys,
         hidden_classes: vec![],
     };
     wm.setup_ewmh();
@@ -253,6 +257,12 @@ impl Wm {
             for &k in &self.esc_keys {
                 // Ctrl+Alt+Escape: force quit the frontmost application.
                 let _ = c.grab_key(true, root, ModMask::from(12u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+            }
+            for &(k, _) in &self.media_keys {
+                // With or without Shift/Ctrl/Alt too.
+                for m in [0u16, 1, 4, 8] {
+                    let _ = c.grab_key(true, root, ModMask::from(m | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+                }
             }
             for &k in &self.s_keys {
                 // Super+Shift+S: take a screenshot.
@@ -1599,11 +1609,37 @@ impl Wm {
                         self.close(w);
                     }
                 }
+                98 => self.restart_in_place(),
                 99 => std::process::exit(0),
                 _ => {}
             }
         }
         self.x.flush();
+    }
+
+    /// Run the (updated) window manager again without closing anything:
+    /// hand every window back to the root where it is, then exec. The new
+    /// one picks them all up again (it manages existing windows at start).
+    fn restart_in_place(&mut self) {
+        use std::os::unix::process::CommandExt;
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            let Some(c) = self.clients.get(&w) else { continue };
+            if c.frame != 0 {
+                let (l, _, t, _) = self.margins(c);
+                let (x, y) = (c.x + l, c.y + t);
+                let frame = c.frame;
+                let _ = self.x.conn.reparent_window(w, self.x.root, x as i16, y as i16);
+                let _ = self.x.conn.destroy_window(frame);
+            }
+            // Hidden windows too, or the new one wouldn't see them.
+            let _ = self.x.conn.map_window(w);
+        }
+        let _ = self.x.conn.set_input_focus(InputFocus::POINTER_ROOT, self.x.root, x11rb::CURRENT_TIME);
+        let _ = self.x.conn.sync();
+        let exe = neoui::xdg::current_exe().unwrap_or_else(|_| "neoos9".into());
+        let err = std::process::Command::new(exe).arg("wm").exec();
+        eprintln!("neoos9 wm: cannot restart: {err}");
     }
 
     fn reload_settings(&mut self) {
@@ -1658,9 +1694,14 @@ impl Wm {
     }
 
     fn key_press(&mut self, e: KeyPressEvent) {
+        if let Some(&(_, action)) = self.media_keys.iter().find(|m| m.0 == e.detail) {
+            let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+            let _ = neoui::xdg::spawn(&[exe, "osd".into(), action.into()], None);
+            return;
+        }
         let st = u16::from(e.state);
         if self.s_keys.contains(&e.detail) && st & 0x41 == 0x41 {
-            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+            let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
             let _ = neoui::xdg::spawn(&[exe, "screenshot".into()], None);
             return;
         }
@@ -1817,6 +1858,7 @@ impl Wm {
                     self.f4_keys = km.keycodes_for(0xFFC1);
                     self.esc_keys = km.keycodes_for(0xFF1B);
                     self.s_keys = km.keycodes_for(0x73);
+                    self.media_keys = media_keys(&km);
                     drop(km);
                     self.grab_keys();
                 }
@@ -1839,4 +1881,15 @@ impl CloneAtoms for Atoms {
     fn clone_atoms(&self) -> Atoms {
         *self
     }
+}
+
+/// Keycodes of the volume and brightness keys on this keyboard.
+fn media_keys(km: &neoui::x::Keymap) -> Vec<(u8, &'static str)> {
+    let mut v = vec![];
+    for &(action, sym) in crate::osd::ACTIONS {
+        for k in km.keycodes_for(sym) {
+            v.push((k, action));
+        }
+    }
+    v
 }

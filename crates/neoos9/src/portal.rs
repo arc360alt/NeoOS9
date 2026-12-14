@@ -187,7 +187,7 @@ async fn run_dialog(title: String, r: Req, save: bool) -> (u32, HashMap<String, 
     for (n, g) in &r.filters {
         args.extend(["--filter".into(), format!("{n}|{}", g.join(";"))]);
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("neoos9"));
+    let exe = neoui::xdg::current_exe().unwrap_or_else(|_| PathBuf::from("neoos9"));
     let child = std::process::Command::new(exe).args(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
     let Ok(mut child) = child else { return (2, HashMap::new()) };
     // Wait without blocking the bus.
@@ -256,7 +256,7 @@ pub fn serve() {
 /// portal preference for the NeoOS9 desktop (left alone if you changed it).
 pub fn setup() {
     let home = platinum::theme::home();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "neoos9".into());
+    let exe = neoui::xdg::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "neoos9".into());
     let svc = home.join(".local/share/dbus-1/services").join(format!("{BUS_NAME}.service"));
     let _ = std::fs::create_dir_all(svc.parent().unwrap());
     let _ = std::fs::write(&svc, format!("[D-BUS Service]\nName={BUS_NAME}\nExec={exe} portal\n"));

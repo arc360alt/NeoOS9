@@ -758,7 +758,7 @@ pub fn open_item(p: &std::path::Path) {
         }
     }
     if p.is_dir() {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = neoui::xdg::current_exe() {
             let _ = xdg::spawn(&[exe.to_string_lossy().to_string(), "open".into(), p.to_string_lossy().to_string()], None);
         }
         return;

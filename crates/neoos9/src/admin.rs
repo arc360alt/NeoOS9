@@ -35,7 +35,7 @@ pub struct Admin {
 }
 
 fn exe() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into())
+    neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into())
 }
 
 /// The X authority file the root process needs to reach this display.

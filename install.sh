@@ -1,34 +1,125 @@
 #!/bin/sh
-# Build and install NeoOS 9.
-#   ./install.sh              install into /usr/local (uses sudo when needed)
-#   PREFIX=$HOME/.local ./install.sh   install for this user only
-#   ./install.sh uninstall    remove what was installed
+# Build and install NeoOS 9. Run ./install.sh -h for the options.
 set -e
 cd "$(dirname "$0")"
+
+usage() {
+    cat <<'HELP'
+Usage: ./install.sh [options]
+
+Builds NeoOS 9 from this folder and installs it (into /usr/local unless
+--prefix or --user), with everything it needs from your distribution.
+
+  -h, --help           show this help
+  -u, --update         update an installed NeoOS: get the newest version from
+                       GitHub (git pull), rebuild, install, and restart the
+                       running desktop so the new version runs right away
+                       (your windows stay open). Skips the package step;
+                       add --deps to include it.
+  -r, --restart        just restart the running desktop on the installed
+                       version (after installing it some other way)
+      --no-restart     don't restart the running desktop after installing
+      --deps           install the distribution packages (default, except
+                       with --update)
+      --no-deps        don't install distribution packages
+      --deps-only      only install the distribution packages, then stop
+      --no-login-screen  don't install or switch to the NeoOS login screen
+      --no-sounds      don't download the Platinum sound track
+      --prefix DIR     install into DIR (default /usr/local)
+      --user           install for this user only (into ~/.local, no sudo
+                       for the programs themselves)
+      --version        show the version in this folder and the installed one
+      --uninstall      remove NeoOS 9 (your settings are kept)
+HELP
+}
+
 PREFIX=${PREFIX:-/usr/local}
+UPDATE=0
+DEPS=default
+DEPS_ONLY=0
+RESTART=auto
+LOGIN_SCREEN=1
+SOUNDS=1
+ACTION=install
+[ "$NEOOS9_NO_DEPS" = 1 ] && DEPS=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        -u|--update) UPDATE=1 ;;
+        -r|--restart) ACTION=restart ;;
+        --no-restart) RESTART=0 ;;
+        --deps) DEPS=1 ;;
+        --no-deps) DEPS=0 ;;
+        --deps-only) DEPS=1; DEPS_ONLY=1 ;;
+        --no-login-screen) LOGIN_SCREEN=0 ;;
+        --no-sounds) SOUNDS=0 ;;
+        --prefix) shift; [ -n "$1" ] || { echo "--prefix needs a folder" >&2; exit 2; }; PREFIX=$1 ;;
+        --prefix=*) PREFIX=${1#--prefix=} ;;
+        --user) PREFIX=$HOME/.local ;;
+        --version) ACTION=version ;;
+        --uninstall|uninstall) ACTION=uninstall ;;
+        *) echo "Unknown option: $1 (see ./install.sh -h)" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ "$DEPS" = default ] && { [ "$UPDATE" = 1 ] && DEPS=0 || DEPS=1; }
 
 SUDO=""
+mkdir -p "$PREFIX" 2>/dev/null || true
 if [ ! -w "$PREFIX" ] && [ "$(id -u)" != 0 ]; then
     SUDO=sudo
 fi
 
 APPS="scribe calculator notepad stickies puzzle keycaps clock launcher sysinfo"
 
-if [ "$1" = uninstall ]; then
-    $SUDO rm -f "$PREFIX/bin/neoos9" "$PREFIX/bin/neoos9-webview"
-    $SUDO rm -rf "$PREFIX/share/neoos9" "$PREFIX/share/themes/NeoOS9" "$PREFIX/share/icons/NeoOS9"
-    for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
-    $SUDO rm -f /usr/share/xsessions/neoos9.desktop
-    $SUDO rm -f /usr/share/xdg-desktop-portal/portals/neoos9.portal
-    sudo rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
-    echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
-    exit 0
+# Restart a running NeoOS desktop (this user's, on this display) on the
+# installed version.
+restart_desktop() {
+    if [ -z "$DISPLAY" ] || ! pgrep -u "$(id -u)" -x neoos9 >/dev/null 2>&1; then
+        echo "(NeoOS isn't running here; the new version starts next time you log in.)"
+        return 0
+    fi
+    echo "Restarting the desktop on the new version…"
+    "$PREFIX/bin/neoos9" restart-desktop || echo "(Could not restart it; log out and back in to use the new version.)"
+}
+
+case "$ACTION" in
+    restart) restart_desktop; exit 0 ;;
+    version)
+        echo "This folder:  $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        if [ -x "$PREFIX/bin/neoos9" ]; then
+            echo "Installed:    $PREFIX/bin/neoos9 (built $(date -r "$PREFIX/bin/neoos9" '+%Y-%m-%d %H:%M'))"
+        else
+            echo "Installed:    not in $PREFIX"
+        fi
+        exit 0 ;;
+    uninstall)
+        $SUDO rm -f "$PREFIX/bin/neoos9" "$PREFIX/bin/neoos9-webview"
+        $SUDO rm -rf "$PREFIX/share/neoos9" "$PREFIX/share/themes/NeoOS9" "$PREFIX/share/icons/NeoOS9"
+        for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
+        sudo rm -f /usr/share/xsessions/neoos9.desktop /usr/share/xdg-desktop-portal/portals/neoos9.portal
+        sudo rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
+        rm -rf "$HOME/.local/share/neoos9/update"
+        echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
+        exit 0 ;;
+esac
+
+# --update: the newest version from GitHub first.
+if [ "$UPDATE" = 1 ]; then
+    if [ -d .git ] && command -v git >/dev/null 2>&1; then
+        echo "Getting the newest version from GitHub…"
+        if ! git pull --ff-only; then
+            echo "(git pull failed — you may have local changes. Installing what's in this folder.)"
+        fi
+    else
+        echo "(Not a git checkout; installing what's in this folder.)"
+    fi
 fi
 
 # Everything NeoOS uses, from the distribution's packages (skip with
 # NEOOS9_NO_DEPS=1). Missing optional pieces only turn features off.
 install_deps() {
-    [ "$NEOOS9_NO_DEPS" = 1 ] && return
+    [ "$DEPS" = 1 ] || return 0
     PSUDO=""
     [ "$(id -u)" != 0 ] && PSUDO=sudo
     echo "Installing the programs NeoOS 9 needs…"
@@ -72,6 +163,7 @@ install_deps() {
     xdg-user-dirs-update >/dev/null 2>&1 || true
 }
 install_deps
+[ "$DEPS_ONLY" = 1 ] && { echo "Packages installed."; exit 0; }
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "NeoOS 9 needs Rust (cargo) to build: https://rustup.rs" >&2
@@ -89,18 +181,27 @@ if ! cargo build --release -p neoweb; then
     echo "(Could not build Voyager's web view: the WebKitGTK 4.1 development package is missing. Install it and run ./install.sh again.)"
 fi
 
+# Install a program beside the old one, then swap it in: replacing a
+# running program in place fails ("text file busy") or crashes it.
+put() { # src dest
+    $SUDO install -Dm755 "$1" "$2.new"
+    $SUDO mv -f "$2.new" "$2"
+}
+
 echo "Installing into $PREFIX…"
-$SUDO install -Dm755 target/release/neoos9 "$PREFIX/bin/neoos9"
+put target/release/neoos9 "$PREFIX/bin/neoos9"
 if [ "$WEBVIEW" = 1 ]; then
-    $SUDO install -Dm755 target/release/neoos9-webview "$PREFIX/bin/neoos9-webview"
+    put target/release/neoos9-webview "$PREFIX/bin/neoos9-webview"
 fi
 $SUDO mkdir -p "$PREFIX/share/neoos9/sounds" "$PREFIX/share/themes"
 $SUDO cp assets/sounds/*.wav "$PREFIX/share/neoos9/sounds/"
 $SUDO rm -rf "$PREFIX/share/themes/NeoOS9"
 $SUDO cp -r themes/NeoOS9 "$PREFIX/share/themes/NeoOS9"
-echo "Getting the Mac OS 9 Platinum sound track…"
-$SUDO "$PREFIX/bin/neoos9" get-sounds "$PREFIX/share/neoos9/sounds/platinum" \
-    || echo "(Could not download the Platinum sounds; get them later in Appearance ▸ Sound.)"
+if [ "$SOUNDS" = 1 ] && [ ! -d "$PREFIX/share/neoos9/sounds/platinum" ]; then
+    echo "Getting the Mac OS 9 Platinum sound track…"
+    $SUDO "$PREFIX/bin/neoos9" get-sounds "$PREFIX/share/neoos9/sounds/platinum" \
+        || echo "(Could not download the Platinum sounds; get them later in Appearance ▸ Sound.)"
+fi
 $SUDO mkdir -p "$PREFIX/share/icons"
 $SUDO "$PREFIX/bin/neoos9" cursor-theme "$PREFIX/share/icons/NeoOS9"
 
@@ -133,7 +234,7 @@ fi
 rm -f /tmp/neoos9.desktop.$$
 
 # The NeoOS login screen (SDDM), made the default.
-if command -v sddm >/dev/null 2>&1; then
+if [ "$LOGIN_SCREEN" = 1 ] && command -v sddm >/dev/null 2>&1; then
     echo "Installing the NeoOS login screen…"
     if $SUDO "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 2>/dev/null \
         || sudo "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9; then
@@ -143,6 +244,13 @@ if command -v sddm >/dev/null 2>&1; then
 fi
 # A fresh install replaces any build waiting from Software Update.
 rm -rf "$HOME/.local/share/neoos9/update"
+
+if [ "$UPDATE" = 1 ] || { [ "$RESTART" = auto ] && [ -n "$DISPLAY" ] && pgrep -u "$(id -u)" -x neoos9 >/dev/null 2>&1; }; then
+    if [ "$RESTART" != 0 ]; then
+        restart_desktop
+    fi
+    [ "$UPDATE" = 1 ] && { echo; echo "NeoOS 9 is up to date."; exit 0; }
+fi
 
 cat <<MSG
 

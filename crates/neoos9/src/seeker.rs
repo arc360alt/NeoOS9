@@ -1154,7 +1154,7 @@ impl Seeker {
                 // The selected folder, or this window's.
                 let dir = sel.iter().find(|i| i.is_dir).and_then(|i| i.path().map(|p| p.to_path_buf())).or(cur_dir);
                 if let Some(d) = dir {
-                    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+                    let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
                     let _ = xdg::spawn(&[exe, "admin".into(), d.to_string_lossy().to_string()], None);
                 }
             }

@@ -34,7 +34,9 @@ only it, when that's missing).
 
 ```sh
 ./install.sh                         # installs into /usr/local
-PREFIX=$HOME/.local ./install.sh     # or just for you
+./install.sh --user                  # or just for you (~/.local)
+./install.sh -u                      # update: git pull, rebuild, install, restart the desktop
+./install.sh -h                      # all the options
 ```
 
 Then log out and choose **NeoOS 9** on the login screen. If you use

@@ -270,7 +270,7 @@ fn notify(path: &std::path::Path, copied: bool, open: Arc<AtomicBool>) {
         let rule = "type='signal',interface='org.freedesktop.Notifications'";
         let Ok(rule) = zbus::MatchRule::try_from(rule) else { return };
         let Ok(it) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(16)) else { return };
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+        let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
         for m in it.flatten() {
             let member = m.header().member().map(|m| m.to_string()).unwrap_or_default();
             if member == "ActionInvoked" {

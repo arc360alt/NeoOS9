@@ -38,6 +38,7 @@ struct Note {
 enum Cmd {
     Show(Note),
     Close(u32),
+    Osd(String),
 }
 
 struct Shared {
@@ -185,6 +186,19 @@ impl Server {
     async fn action_invoked(e: &SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
 }
 
+/// Volume and brightness keys (from `neoos9 osd`).
+struct OsdServer {
+    sh: Arc<Shared>,
+}
+
+#[zbus::interface(name = "org.neoos9.OSD")]
+impl OsdServer {
+    fn key(&self, action: &str) {
+        self.sh.cmds.lock().unwrap().push(Cmd::Osd(action.to_string()));
+        self.sh.waker.wake();
+    }
+}
+
 struct Shown {
     note: Note,
     win: WinId,
@@ -196,6 +210,8 @@ struct Notifyd {
     sh: Arc<Shared>,
     conn: zbus::blocking::Connection,
     shown: Vec<Shown>,
+    /// The volume/brightness display: window, what it shows, when it goes.
+    osd: Option<(WinId, crate::osd::Level, Instant)>,
 }
 
 /// Wrapped lines of the summary and body for the text column.
@@ -290,8 +306,27 @@ impl Notifyd {
         }
     }
 
+    fn show_osd(&mut self, cx: &mut Cx, action: &str) {
+        let Some(lv) = crate::osd::apply(action) else { return };
+        let until = Instant::now() + Duration::from_millis(1500);
+        match &mut self.osd {
+            Some((w, l, u)) => {
+                *l = lv;
+                *u = until;
+                cx.redraw(*w);
+            }
+            None => {
+                let (sw, sh) = cx.x.screen_size();
+                let (sw, sh) = (sw / cx.scale, sh / cx.scale);
+                let (ow, oh) = (crate::osd::W, crate::osd::H);
+                let w = cx.open_window(WindowSpec::new("Volume", ow, oh).kind(WinKind::Panel).at((sw - ow) / 2, sh * 3 / 4 - oh / 2).min(1, 1).fixed());
+                self.osd = Some((w, lv, until));
+            }
+        }
+    }
+
     fn schedule(&self, cx: &mut Cx) {
-        if let Some(t) = self.shown.iter().filter_map(|s| s.until).min() {
+        if let Some(t) = self.shown.iter().filter_map(|s| s.until).chain(self.osd.map(|o| o.2)).min() {
             let ms = t.saturating_duration_since(Instant::now()).as_millis() as u64;
             cx.set_timer(ms.max(50));
         }
@@ -303,6 +338,7 @@ pub fn run() {
         let sh = Arc::new(Shared { cmds: Mutex::new(vec![]), next: Mutex::new(0), waker: cx.app_waker() });
         let conn = zbus::blocking::connection::Builder::session()
             .and_then(|b| b.serve_at(PATH, Server { sh: sh.clone() }))
+            .and_then(|b| b.serve_at("/org/neoos9/OSD", OsdServer { sh: sh.clone() }))
             .and_then(|b| b.build())
             .and_then(|c| {
                 c.request_name_with_flags("org.freedesktop.Notifications", zbus::fdo::RequestNameFlags::DoNotQueue.into())
@@ -310,7 +346,7 @@ pub fn run() {
                     .and_then(|r| if r == zbus::fdo::RequestNameReply::PrimaryOwner { Ok(c) } else { Err(zbus::Error::NameTaken) })
             });
         match conn {
-            Ok(conn) => Notifyd { sh, conn, shown: vec![] },
+            Ok(conn) => Notifyd { sh, conn, shown: vec![], osd: None },
             Err(e) => {
                 // Another notification server is already running.
                 eprintln!("neoos9 notifyd: {e}");
@@ -332,9 +368,16 @@ impl App for Notifyd {
             match c {
                 Cmd::Show(n) => self.show(cx, n),
                 Cmd::Close(id) => self.remove(cx, id, 3),
+                Cmd::Osd(a) => self.show_osd(cx, &a),
             }
         }
         let now = Instant::now();
+        if let Some((w, _, until)) = self.osd {
+            if until <= now {
+                cx.close(w);
+                self.osd = None;
+            }
+        }
         let expired: Vec<u32> = self.shown.iter().filter(|s| s.until.map(|t| t <= now).unwrap_or(false)).map(|s| s.note.id).collect();
         for id in expired {
             self.remove(cx, id, 1);
@@ -343,6 +386,14 @@ impl App for Notifyd {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        if let Some((w, lv, _)) = self.osd {
+            if w == ui.win {
+                let ac = ui.accent();
+                crate::osd::paint(ui.c, lv, &ac);
+                self.schedule(ui.cx);
+                return;
+            }
+        }
         let Some(i) = self.shown.iter().position(|s| s.win == ui.win) else { return };
         ui.want_motion();
         let (w, h) = (ui.w, ui.h);

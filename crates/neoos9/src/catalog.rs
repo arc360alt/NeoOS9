@@ -60,7 +60,7 @@ pub fn icon(b: &Builtin, size: i32) -> Image {
 
 /// Command line for a built-in program.
 pub fn argv(id: &str) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+    let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
     match id.strip_prefix("panel:") {
         Some(p) => vec![exe, "panel".into(), p.into()],
         None => vec![exe, id.into()],
@@ -99,7 +99,7 @@ fn try_cmds(cmds: &[&[&str]]) -> Result<(), String> {
 /// Power actions run in their own process (`neoos9 power …`) so a slow or
 /// password-asking command never holds up the menu bar or Seeker.
 fn spawn_power(action: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+    let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
     xdg::spawn(&[exe, "power".into(), action.into()], None).map_err(|e| e.to_string())
 }
 
