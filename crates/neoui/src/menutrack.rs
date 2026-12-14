@@ -29,7 +29,7 @@ pub struct TrackOpts<'a> {
     /// Item to highlight first (pop-up menus).
     pub hilite: Option<usize>,
     pub accent: Accent,
-    pub scale: i32,
+    pub scale: platinum::Scale,
     pub blinks: i64,
     /// The pointer button is still held (menus opened by a press).
     pub held: bool,
@@ -67,7 +67,7 @@ struct Level {
 const ARROW: i32 = 16;
 
 impl Level {
-    fn contains(&self, rx: i32, ry: i32, s: i32) -> Option<(i32, i32)> {
+    fn contains(&self, rx: i32, ry: i32, s: platinum::Scale) -> Option<(i32, i32)> {
         let (lx, ly) = ((rx - self.x) / s, (ry - self.y) / s);
         if rx >= self.x && ry >= self.y && lx < self.w && ly < self.h {
             Some((lx, ly))
@@ -117,12 +117,12 @@ impl Level {
         }
     }
     /// Top of item i in root pixels.
-    fn item_root_y(&self, i: usize, s: i32) -> i32 {
+    fn item_root_y(&self, i: usize, s: platinum::Scale) -> i32 {
         self.y + (menu::item_rect(&self.items, self.w, i).y - self.scroll) * s
     }
 }
 
-fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32, scale: i32, accent: &Accent, alt_left: Option<i32>) -> Level {
+fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32, scale: platinum::Scale, accent: &Accent, alt_left: Option<i32>) -> Level {
     let (mw, mh) = menu::menu_size(&items);
     let w = mw.max(min_w);
     let content_h = mh;
@@ -173,7 +173,7 @@ fn open_level(x: &X, items: Vec<MenuItem>, mut px: i32, mut py: i32, min_w: i32,
     lv
 }
 
-fn paint_level(x: &X, lv: &mut Level, accent: &Accent, scale: i32) {
+fn paint_level(x: &X, lv: &mut Level, accent: &Accent, scale: platinum::Scale) {
     lv.canvas.clear(platinum::gray(0xD));
     if lv.content_h <= lv.h {
         menu::paint_menu(&mut lv.canvas, &lv.items, lv.w, lv.h, lv.hilite, accent, true);
@@ -252,7 +252,7 @@ fn snd(u: Ui) {
 }
 
 pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
-    let s = opts.scale.max(1);
+    let s = opts.scale;
     let accent = opts.accent;
     let mut levels: Vec<Level> = vec![open_level(x, items.to_vec(), opts.x, opts.y, opts.min_w, s, &accent, None)];
     if let Some(h) = opts.hilite {
@@ -365,7 +365,7 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                                 let parent = &levels[li];
                                 let sub = parent.items[i].submenu.clone().unwrap_or_default();
                                 let px = parent.x + (parent.w - 2) * s;
-                                let py = parent.item_root_y(i, s) - s;
+                                let py = parent.item_root_y(i, s) - 1 * s;
                                 let left = parent.x;
                                 levels[li].open_sub = Some(i);
                                 let lv = open_level(x, sub, px, py, 0, s, &accent, Some(left));
@@ -513,7 +513,7 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
                         let lv = &levels[last];
                         if let Some(i) = lv.hilite.filter(|&i| lv.items[i].submenu.is_some()) {
                             let sub = lv.items[i].submenu.clone().unwrap_or_default();
-                            let (px, py, left) = (lv.x + (lv.w - 2) * s, lv.item_root_y(i, s) - s, lv.x);
+                            let (px, py, left) = (lv.x + (lv.w - 2) * s, lv.item_root_y(i, s) - 1 * s, lv.x);
                             levels[last].open_sub = Some(i);
                             let mut nl = open_level(x, sub, px, py, 0, s, &accent, Some(left));
                             nl.hilite = next_selectable(&nl.items, None, 1);
@@ -593,7 +593,7 @@ pub fn item_at_path<'a>(items: &'a [MenuItem], path: &[usize]) -> Option<&'a Men
 
 /// Show a contextual or pop-up menu at a root point; returns the chosen
 /// item's id.
-pub fn popup(x: &X, items: &[MenuItem], rx: i32, ry: i32, accent: Accent, scale: i32, held: bool) -> Option<String> {
+pub fn popup(x: &X, items: &[MenuItem], rx: i32, ry: i32, accent: Accent, scale: platinum::Scale, held: bool) -> Option<String> {
     let opts = TrackOpts { x: rx, y: ry, min_w: 0, bar: None, hilite: None, accent, scale, blinks: 1, held, sticky: true };
     match track(x, items, opts) {
         TrackResult::Chosen(p) => item_at_path(items, &p).map(|i| i.id.clone()),

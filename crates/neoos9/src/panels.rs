@@ -25,6 +25,7 @@ enum Kind {
     MenuOptions,
     ControlStrip,
     DefaultApps,
+    SoftwareUpdate,
 }
 
 const KINDS: &[(&str, Kind, i32, i32)] = &[
@@ -41,6 +42,7 @@ const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("menu", Kind::MenuOptions, 420, 340),
     ("controlstrip", Kind::ControlStrip, 420, 396),
     ("defaultapps", Kind::DefaultApps, 460, 484),
+    ("softwareupdate", Kind::SoftwareUpdate, 440, 300),
 ];
 
 pub(crate) struct XrandrOutput {
@@ -614,11 +616,17 @@ impl Panel {
                 }
                 let y = py + 6 + 8 * 22 + 6;
                 ui.label(px, y + 14, "Interface size:");
-                let mut sc = (s.scale() - 1) as usize;
-                if ui.popup_str(Rect::new(px + 110, y, 150, 20), &["Normal (1×)", "Large (2×)", "Huge (3×)"], &mut sc) {
-                    change_settings(ui.cx, |s| s.set("scale", &(sc + 1).to_string()));
+                let steps = platinum::scale::STEPS;
+                let cur = s.scale();
+                let mut sc = steps.iter().enumerate().min_by_key(|(_, &v)| (v as i32 - cur.0 as i32).abs()).map(|(i, _)| i).unwrap_or(0) as i32;
+                let sw = 170;
+                if ui.slider(px + 110, y + 2, sw, steps.len() as i32, &mut sc) {
+                    let v = platinum::Scale(steps[sc as usize]).setting();
+                    change_settings(ui.cx, |s| s.set("scale", &v));
                     self.status = "Log out and back in for the new size to take full effect.".into();
                 }
+                let shown = platinum::Scale(steps[sc as usize]).label();
+                ui.label_bold(px + 110 + sw + 12, y + 14, &shown);
                 if !self.status.is_empty() {
                     ui.small(px, y + 40, &self.status);
                 }
@@ -1012,6 +1020,65 @@ impl Panel {
         }
     }
 
+    fn software_update(&mut self, ui: &mut Ui) {
+        use crate::updater;
+        let w = ui.w;
+        let s = ui.cx.settings.clone();
+        let st = updater::state();
+        let get = |k: &str| st.get(k).cloned().unwrap_or_default();
+        ui.frame_in(1000);
+        ui.group(Rect::new(12, 12, w - 24, 96), "This Computer");
+        ui.small(26, 38, "Running version:");
+        ui.label_bold(150, 38, &updater::short(updater::COMMIT));
+        ui.small(26, 58, "Ready for next login:");
+        let pending = updater::pending_commit().filter(|p| p != updater::COMMIT);
+        ui.label(150, 58, &match &pending {
+            Some(p) => updater::short(p),
+            None => "—".into(),
+        });
+        ui.small(26, 78, "Source:");
+        ui.small(150, 78, updater::REPO.trim_end_matches(".git"));
+        ui.small(26, 96, "Last checked:");
+        let checked: i64 = get("checked").parse().unwrap_or(0);
+        let fmt = if checked > 0 { xdg::format_timestamp(checked, false) } else { "Never".into() };
+        ui.small(150, 96, &fmt);
+
+        ui.group(Rect::new(12, 118, w - 24, 112), "Status");
+        let status = get("status");
+        let detail = get("detail");
+        let text = match status.as_str() {
+            "checking" | "building" => if detail.is_empty() { "Working…".to_string() } else { detail.clone() },
+            "ready" => {
+                let m = get("message");
+                if m.is_empty() { "A new version is ready. Log out and back in to use it.".to_string() } else { format!("“{m}” is ready. Log out and back in to use it.") }
+            }
+            "error" => format!("The last update didn't work: {detail}"),
+            "current" => "NeoOS is up to date.".to_string(),
+            _ => "NeoOS checks GitHub for new versions while you're logged in.".to_string(),
+        };
+        let f = font::views();
+        let mut y = 140;
+        for l in f.wrap(&text, w - 52).iter().take(4) {
+            ui.small(26, y, l);
+            y += 14;
+        }
+        let busy = matches!(status.as_str(), "checking" | "building");
+        if busy {
+            // A barber-pole style hint that it's working.
+            let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 1000 % 10) as f32 / 10.0;
+            ui.progress(26, 198, w - 52, t);
+        }
+        let mut auto = s.bool_or("auto-update", true);
+        if ui.checkbox(16, 246, "Check for updates and build them automatically", &mut auto) {
+            change_settings(ui.cx, |s| s.set_bool("auto-update", auto));
+        }
+        if ui.button_ex(Rect::new(w - 126, ui.h - 32, 110, 20), "Update Now", true, !busy) {
+            let _ = xdg::spawn(&crate::catalog::argv("update"), None);
+            ui.frame_in(300);
+        }
+        ui.small(16, ui.h - 18, "Updates need git and Rust (cargo).");
+    }
+
     fn energy(&mut self, ui: &mut Ui) {
         let w = ui.w;
         let s = ui.cx.settings.clone();
@@ -1292,6 +1359,7 @@ impl App for Panel {
             Kind::MenuOptions => self.menu_options(ui),
             Kind::ControlStrip => self.control_strip(ui),
             Kind::DefaultApps => self.default_apps(ui),
+            Kind::SoftwareUpdate => self.software_update(ui),
         }
     }
 

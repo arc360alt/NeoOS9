@@ -46,6 +46,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "panel:network", name: "Network", icon: "ext-ethernet", kind: Kind::Panel, about: "Network interfaces and addresses." },
     Builtin { id: "panel:controlstrip", name: "Control Strip", icon: "control-panels", kind: Kind::Panel, about: "The strip of quick settings and the system tray." },
     Builtin { id: "panel:defaultapps", name: "Default Apps", icon: "sf-application-support", kind: Kind::Panel, about: "The programs that open web pages, folders, text, pictures, movies and music." },
+    Builtin { id: "panel:softwareupdate", name: "Software Update", icon: "sf-software-components", kind: Kind::Panel, about: "Keep NeoOS up to date with new versions from GitHub." },
     Builtin { id: "panel:menu", name: "NeoOS Menu Options", icon: "cp-zacmenu", kind: Kind::Panel, about: "Items in the NeoOS menu." },
 ];
 
@@ -95,16 +96,51 @@ fn try_cmds(cmds: &[&[&str]]) -> Result<(), String> {
     Err(last)
 }
 
+/// Power actions run in their own process (`neoos9 power …`) so a slow or
+/// password-asking command never holds up the menu bar or Seeker.
+fn spawn_power(action: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+    xdg::spawn(&[exe, "power".into(), action.into()], None).map_err(|e| e.to_string())
+}
+
 pub fn shut_down() -> Result<(), String> {
-    try_cmds(&[&["loginctl", "poweroff"], &["systemctl", "poweroff"], &["sudo", "-n", "shutdown", "-h", "now"], &["sudo", "-n", "poweroff"], &["poweroff"]])
+    spawn_power("poweroff")
 }
 
 pub fn restart() -> Result<(), String> {
-    try_cmds(&[&["loginctl", "reboot"], &["systemctl", "reboot"], &["sudo", "-n", "shutdown", "-r", "now"], &["sudo", "-n", "reboot"], &["reboot"]])
+    spawn_power("reboot")
 }
 
 pub fn sleep() -> Result<(), String> {
-    try_cmds(&[&["loginctl", "suspend"], &["systemctl", "suspend"], &["zzz"], &["sudo", "-n", "zzz"]])
+    spawn_power("suspend")
+}
+
+/// The commands for a power action without a password, then the ones to
+/// run as administrator if those are refused.
+pub fn power_cmds(action: &str) -> (Vec<Vec<&'static str>>, Vec<Vec<&'static str>>) {
+    match action {
+        "reboot" => (vec![vec!["loginctl", "--no-ask-password", "reboot"], vec!["systemctl", "--no-ask-password", "reboot"], vec!["sudo", "-n", "reboot"]], vec![vec!["reboot"], vec!["shutdown", "-r", "now"]]),
+        "poweroff" => (vec![vec!["loginctl", "--no-ask-password", "poweroff"], vec!["systemctl", "--no-ask-password", "poweroff"], vec!["sudo", "-n", "poweroff"]], vec![vec!["poweroff"], vec!["shutdown", "-h", "now"]]),
+        _ => (vec![vec!["loginctl", "--no-ask-password", "suspend"], vec!["systemctl", "--no-ask-password", "suspend"], vec!["sudo", "-n", "zzz"]], vec![vec!["zzz"], vec!["loginctl", "suspend"]]),
+    }
+}
+
+/// `neoos9 power reboot|poweroff|suspend`.
+pub fn power_main(args: Vec<String>) {
+    let action = args.first().map(String::as_str).unwrap_or("");
+    if !["reboot", "poweroff", "suspend"].contains(&action) {
+        eprintln!("usage: neoos9 power reboot|poweroff|suspend");
+        std::process::exit(2);
+    }
+    let (plain, _) = power_cmds(action);
+    let cmds: Vec<&[&str]> = plain.iter().map(|v| v.as_slice()).collect();
+    match try_cmds(&cmds) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("neoos9 power: {e}; asking for an administrator password");
+            crate::admin::run_power(action);
+        }
+    }
 }
 
 /// End the session: ask the window manager to quit.

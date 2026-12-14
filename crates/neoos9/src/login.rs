@@ -1,0 +1,344 @@
+//! The login screen: an SDDM theme in the Platinum style.
+//!
+//! `neoos9 login-theme DIR` writes the theme: every picture (desktop
+//! pattern, menu bar, the login window with its labels and fields, buttons,
+//! messages, session names) is drawn here by the real Platinum code, and a
+//! small QML file places them and handles typing and clicks. `install.sh`
+//! puts it in /usr/share/sddm/themes/neoos9 and makes it SDDM's theme.
+
+use platinum::frame::{self, FrameState, Part, Style};
+use platinum::{font, gray, icons, widgets, Canvas, Rect, BLACK, WHITE};
+use std::path::Path;
+
+const W: i32 = 420;
+const H: i32 = 286;
+const FIELD_X: i32 = 176;
+const FIELD_W: i32 = 210;
+const NAME_Y: i32 = 98;
+const PASS_Y: i32 = 130;
+const FIELD_H: i32 = 22;
+const BTN_Y: i32 = H - 40;
+
+fn save(c: &Canvas, path: &Path) -> std::io::Result<()> {
+    let mut rgba = Vec::with_capacity(c.px.len() * 4);
+    for &p in &c.px {
+        let a = (p >> 24) & 0xFF;
+        // Canvas pixels are opaque unless we cleared them to 0.
+        let a = if p == 0 { 0 } else if a == 0 { 0xFF } else { a };
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, a as u8]);
+    }
+    let f = std::fs::File::create(path)?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), c.w as u32, c.h as u32);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    let mut w = e.write_header().map_err(std::io::Error::other)?;
+    w.write_image_data(&rgba).map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+fn image_canvas(img: &platinum::Image) -> Canvas {
+    let mut c = Canvas::new(img.w, img.h);
+    c.image(img, 0, 0);
+    c
+}
+
+/// Text on a transparent background, as an image.
+fn text(t: &str, f: &font::Font, color: u32) -> Canvas {
+    let w = f.width(t).max(1) + 2;
+    let h = 18;
+    let mut c = Canvas::new(w, h);
+    c.px.iter_mut().for_each(|p| *p = 0);
+    f.draw(&mut c, 0, 13, t, color | 0xFF00_0000);
+    c
+}
+
+fn button_img(label: &str, w: i32, default: bool, pressed: bool) -> Canvas {
+    let ring = if default { 4 } else { 0 };
+    let mut c = Canvas::new(w + 2 * ring, 20 + 2 * ring);
+    c.clear(gray(0xD));
+    widgets::button(&mut c, Rect::new(ring, ring, w, 20), label, default, pressed, true);
+    c
+}
+
+/// File-name-safe version of a name, as the QML computes it too.
+fn slug(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+fn session_names() -> Vec<String> {
+    let mut v = vec![];
+    for d in ["/usr/share/xsessions", "/usr/share/wayland-sessions", "/usr/local/share/xsessions"] {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            if let Ok(t) = std::fs::read_to_string(e.path()) {
+                if let Some(n) = t.lines().find_map(|l| l.strip_prefix("Name=")) {
+                    v.push(n.trim().to_string());
+                }
+            }
+        }
+    }
+    v.push("NeoOS 9".into());
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub fn write_theme(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let sys = font::system();
+    let small = font::views();
+
+    // The desktop and the menu bar.
+    save(&image_canvas(&platinum::theme::pattern("neo-blue")), &dir.join("pattern.png"))?;
+    let bar_h = platinum::menu::BAR_H;
+    let mut bar = Canvas::new(64, bar_h);
+    bar.clear(gray(0xD));
+    bar.hline(0, 63, bar_h - 1, BLACK);
+    bar.hline(0, 63, 0, WHITE);
+    save(&bar, &dir.join("menubar.png"))?;
+    let mut logo = Canvas::new(40, bar_h - 1);
+    logo.clear(gray(0xD));
+    logo.hline(0, 39, 0, WHITE);
+    logo.image(&icons::logo(16), 14, (bar_h - 1 - 16) / 2);
+    save(&logo, &dir.join("menubar-logo.png"))?;
+
+    // The login window.
+    let st = FrameState { style: Style::Dialog, w: W, h: H, active: true, collapsed: false, has_close: false, has_zoom: false, has_collapse: false, has_grow: false, pressed: Part::None, title: "Welcome to NeoOS" };
+    let mut c = Canvas::new(W + frame::SHADOW, H + frame::SHADOW);
+    c.px.iter_mut().for_each(|p| *p = 0);
+    frame::paint(&mut c, &st, 0);
+    // paint() fills the shadow corner area with bg (0 = clear); the face:
+    let m = frame::margins(Style::Dialog);
+    c.fill(Rect::new(m.left, m.top, W - m.left - m.right, H - m.top - m.bottom), gray(0xD));
+    c.image(&icons::logo(64), 26, m.top + 18);
+    sys.draw(&mut c, 110, m.top + 30, "Welcome to NeoOS 9", BLACK);
+    let mut y = m.top + 48;
+    for l in small.wrap("Enter your name and password, then click Log In.", W - 140) {
+        small.draw(&mut c, 110, y, &l, BLACK);
+        y += 13;
+    }
+    let label_r = |c: &mut Canvas, t: &str, fy: i32| {
+        let w = sys.width(t);
+        sys.draw(c, FIELD_X - 10 - w, fy + 15, t, BLACK);
+    };
+    label_r(&mut c, "Name:", NAME_Y);
+    label_r(&mut c, "Password:", PASS_Y);
+    widgets::edit_frame(&mut c, Rect::new(FIELD_X, NAME_Y, FIELD_W, FIELD_H));
+    widgets::edit_frame(&mut c, Rect::new(FIELD_X, PASS_Y, FIELD_W, FIELD_H));
+    widgets::separator(&mut c, m.left + 12, W - m.right - 12, BTN_Y - 14);
+    save(&c, &dir.join("window.png"))?;
+
+    // The focus ring around a field.
+    let ac = platinum::Settings::load().accent();
+    let mut ring = Canvas::new(FIELD_W + 8, FIELD_H + 8);
+    ring.px.iter_mut().for_each(|p| *p = 0);
+    widgets::focus_ring(&mut ring, Rect::new(4, 4, FIELD_W, FIELD_H), &ac, 0);
+    // Keep only the ring (the field itself is drawn in window.png).
+    for yy in 2..FIELD_H + 6 {
+        for xx in 2..FIELD_W + 6 {
+            if (4..FIELD_H + 4).contains(&yy) && (4..FIELD_W + 4).contains(&xx) {
+                ring.px[(yy * ring.w + xx) as usize] = 0;
+            }
+        }
+    }
+    save(&ring, &dir.join("focus.png"))?;
+
+    // Buttons, normal and pressed.
+    for (id, label, def) in [("login", "Log In", true), ("restart", "Restart", false), ("shutdown", "Shut Down", false), ("sleep", "Sleep", false)] {
+        let w = widgets::button_width(label).max(76);
+        save(&button_img(label, w, def, false), &dir.join(format!("btn-{id}.png")))?;
+        save(&button_img(label, w, def, true), &dir.join(format!("btn-{id}-down.png")))?;
+    }
+    // The session popup: one picture per installed session.
+    let pw = 170;
+    for n in session_names() {
+        let mut p = Canvas::new(pw, 20);
+        p.clear(gray(0xD));
+        widgets::popup_button(&mut p, Rect::new(0, 0, pw, 20), &n, false, true);
+        save(&p, &dir.join(format!("session-{}.png", slug(&n))))?;
+        let mut p = Canvas::new(pw, 20);
+        p.clear(gray(0xD));
+        widgets::popup_button(&mut p, Rect::new(0, 0, pw, 20), &n, true, true);
+        save(&p, &dir.join(format!("session-{}-down.png", slug(&n))))?;
+    }
+    let mut p = Canvas::new(pw, 20);
+    p.clear(gray(0xD));
+    widgets::popup_button(&mut p, Rect::new(0, 0, pw, 20), "", false, true);
+    save(&p, &dir.join("session-blank.png"))?;
+    // Messages.
+    save(&text("Sorry, that name or password is incorrect. Try again.", small, 0xCC0000), &dir.join("msg-wrong.png"))?;
+    save(&text("Logging in…", small, 0x000000), &dir.join("msg-busy.png"))?;
+    save(&text("Session:", sys, 0x000000), &dir.join("lbl-session.png"))?;
+
+    let qml = MAIN_QML
+        .replace("@W@", &(W + frame::SHADOW).to_string())
+        .replace("@H@", &(H + frame::SHADOW).to_string())
+        .replace("@FX@", &FIELD_X.to_string())
+        .replace("@FW@", &FIELD_W.to_string())
+        .replace("@FH@", &FIELD_H.to_string())
+        .replace("@NY@", &NAME_Y.to_string())
+        .replace("@PY@", &PASS_Y.to_string())
+        .replace("@BY@", &BTN_Y.to_string())
+        .replace("@BAR@", &bar_h.to_string())
+        .replace("@ML@", &m.left.to_string());
+    std::fs::write(dir.join("Main.qml"), qml)?;
+    std::fs::write(
+        dir.join("metadata.desktop"),
+        "[SddmGreeterTheme]\nName=NeoOS 9\nDescription=The NeoOS 9 Platinum login screen\nAuthor=NeoOS\nType=sddm-theme\nVersion=1.0\nMainScript=Main.qml\nConfigFile=theme.conf\nTheme-Id=neoos9\nTheme-API=2.0\nQtVersion=6\n",
+    )?;
+    std::fs::write(dir.join("theme.conf"), "[General]\n")?;
+    Ok(())
+}
+
+pub fn run(args: Vec<String>) {
+    let Some(dir) = args.first() else {
+        eprintln!("usage: neoos9 login-theme DIR");
+        std::process::exit(2);
+    };
+    if let Err(e) = write_theme(Path::new(dir)) {
+        eprintln!("neoos9 login-theme: {e}");
+        std::process::exit(1);
+    }
+}
+
+const MAIN_QML: &str = r##"// NeoOS 9 login screen (written by `neoos9 login-theme`).
+import QtQuick 2.0
+
+Rectangle {
+    id: root
+    color: "#6666cc"
+    // Platinum pixels are doubled (tripled…) on big screens.
+    property int px: Math.max(1, Math.floor(Math.min(width / 1024, height / 720)))
+    property int sessionIndex: sessionModel.lastIndex >= 0 ? sessionModel.lastIndex : 0
+    property bool busy: false
+    property bool wrong: false
+    property string font1: "Charcoal, ChicagoFLF, Chicago, Geneva, DejaVu Sans"
+
+    function slug(s) { return s.toLowerCase().replace(/[^a-z0-9]/g, "_") }
+    function sessionName(i, n) {
+        // n (the count) makes bindings update once the sessions are loaded.
+        if (n === 0) return ""
+        var it = sessionNames.itemAt(i)
+        return it ? it.sname : ""
+    }
+    function doLogin() {
+        if (busy || nameField.text.length === 0) return
+        busy = true
+        wrong = false
+        sddm.login(nameField.text, passField.text, sessionIndex)
+    }
+
+    Repeater { id: sessionNames; model: sessionModel; delegate: Item { property string sname: model.name } }
+
+    Connections {
+        target: sddm
+        function onLoginFailed() {
+            busy = false
+            wrong = true
+            passField.text = ""
+            passField.forceActiveFocus()
+        }
+        function onLoginSucceeded() { busy = true }
+    }
+
+    Item {
+        id: screen
+        width: root.width / root.px
+        height: root.height / root.px
+        scale: root.px
+        transformOrigin: Item.TopLeft
+
+        Image { anchors.fill: parent; source: "pattern.png"; fillMode: Image.Tile; smooth: false }
+
+        // The menu bar: the NeoOS logo and a clock.
+        Image { x: 0; y: 0; width: parent.width; height: @BAR@; source: "menubar.png"; fillMode: Image.Stretch; smooth: false }
+        Image { x: 0; y: 0; source: "menubar-logo.png"; smooth: false }
+        Text {
+            id: clock
+            anchors.right: parent.right; anchors.rightMargin: 14
+            y: 0; height: @BAR@ - 1
+            verticalAlignment: Text.AlignVCenter
+            font.family: root.font1; font.pixelSize: 12; font.bold: true
+            text: Qt.formatTime(new Date(), "h:mm AP")
+            Timer { interval: 1000; running: true; repeat: true; onTriggered: clock.text = Qt.formatTime(new Date(), "h:mm AP") }
+        }
+
+        // The login window.
+        Item {
+            id: win
+            width: @W@; height: @H@
+            x: Math.round((screen.width - width) / 2)
+            y: Math.round((screen.height - height) / 2.6)
+            Image { source: "window.png"; smooth: false }
+
+            Image { x: @FX@ - 4; y: (nameField.activeFocus ? @NY@ : @PY@) - 4; source: "focus.png"; smooth: false; visible: nameField.activeFocus || passField.activeFocus }
+
+            TextInput {
+                id: nameField
+                x: @FX@ + 4; y: @NY@ + 3; width: @FW@ - 8; height: @FH@ - 6
+                clip: true
+                font.family: root.font1; font.pixelSize: 12
+                verticalAlignment: TextInput.AlignVCenter
+                selectByMouse: true
+                selectionColor: "#ccccff"; selectedTextColor: "black"
+                text: userModel.lastUser
+                KeyNavigation.tab: passField
+                Keys.onReturnPressed: passField.forceActiveFocus()
+                Keys.onEnterPressed: passField.forceActiveFocus()
+            }
+            TextInput {
+                id: passField
+                x: @FX@ + 4; y: @PY@ + 3; width: @FW@ - 8; height: @FH@ - 6
+                clip: true
+                echoMode: TextInput.Password
+                passwordCharacter: "•"
+                font.family: root.font1; font.pixelSize: 12
+                verticalAlignment: TextInput.AlignVCenter
+                KeyNavigation.tab: nameField
+                Keys.onReturnPressed: root.doLogin()
+                Keys.onEnterPressed: root.doLogin()
+                Component.onCompleted: if (nameField.text.length > 0) forceActiveFocus(); else nameField.forceActiveFocus()
+            }
+
+            Image { x: @FX@; y: @PY@ + 30; source: "msg-wrong.png"; smooth: false; visible: root.wrong }
+            Image { x: @FX@; y: @PY@ + 30; source: "msg-busy.png"; smooth: false; visible: root.busy }
+
+            // Session popup (click to choose the next one).
+            Image { x: @ML@ + 16; y: @BY@ - 50; source: "lbl-session.png"; smooth: false }
+            Item {
+                id: sessionPopup
+                x: @FX@; y: @BY@ - 52; width: 170; height: 20
+                property string img: "session-" + root.slug(root.sessionName(root.sessionIndex, sessionNames.count)) + (sessionMouse.pressed ? "-down" : "") + ".png"
+                Image { id: sessImg; source: sessionPopup.img; smooth: false }
+                Image { source: "session-blank.png"; smooth: false; visible: sessImg.status !== Image.Ready
+                    Text { x: 8; y: 3; font.family: root.font1; font.pixelSize: 12; text: root.sessionName(root.sessionIndex, sessionNames.count) }
+                }
+                MouseArea { id: sessionMouse; anchors.fill: parent
+                    onClicked: root.sessionIndex = sessionNames.count > 0 ? (root.sessionIndex + 1) % sessionNames.count : 0 }
+            }
+
+            // Buttons.
+            Row {
+                x: @ML@ + 14; y: @BY@
+                spacing: 10
+                Image {
+                    source: restartMouse.pressed ? "btn-restart-down.png" : "btn-restart.png"; smooth: false
+                    visible: sddm.canReboot
+                    MouseArea { id: restartMouse; anchors.fill: parent; onClicked: sddm.reboot() }
+                }
+                Image {
+                    source: shutdownMouse.pressed ? "btn-shutdown-down.png" : "btn-shutdown.png"; smooth: false
+                    visible: sddm.canPowerOff
+                    MouseArea { id: shutdownMouse; anchors.fill: parent; onClicked: sddm.powerOff() }
+                }
+            }
+            Image {
+                id: loginBtn
+                x: @W@ - 1 - @ML@ - 14 - width + 4; y: @BY@ - 4
+                source: loginMouse.pressed ? "btn-login-down.png" : "btn-login.png"; smooth: false
+                MouseArea { id: loginMouse; anchors.fill: parent; onClicked: root.doLogin() }
+            }
+        }
+    }
+}
+"##;

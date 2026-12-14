@@ -123,7 +123,7 @@ fn setup_cursors() {
         let p = format!("{}:{}:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps", icons.display(), home.join(".icons").display());
         std::env::set_var("XCURSOR_PATH", p);
     }
-    let size = 16 * s.scale();
+    let size: i32 = 16 * s.scale();
     std::env::set_var("XCURSOR_THEME", &theme);
     std::env::set_var("XCURSOR_SIZE", size.to_string());
     if xdg::which("xrdb").is_some() {
@@ -168,7 +168,7 @@ pub fn run() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let mut parts = vec![Part { name: "menubar", child: None, starts: vec![] }, Part { name: "seeker", child: None, starts: vec![] }, Part { name: "notifyd", child: None, starts: vec![] }];
+    let mut parts = vec![Part { name: "menubar", child: None, starts: vec![] }, Part { name: "seeker", child: None, starts: vec![] }, Part { name: "notifyd", child: None, starts: vec![] }, Part { name: "updater", child: None, starts: vec![] }];
     for p in parts.iter_mut() {
         p.child = start(p.name);
         p.starts.push(Instant::now());

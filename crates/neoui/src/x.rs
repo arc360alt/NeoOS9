@@ -50,7 +50,7 @@ pub struct X {
     pub keymap: RefCell<Keymap>,
     pub max_req: usize,
     gc: RefCell<Option<Gcontext>>,
-    cursors: RefCell<std::collections::HashMap<(platinum::cursors::Shape, i32), Cursor>>,
+    cursors: RefCell<std::collections::HashMap<(platinum::cursors::Shape, platinum::Scale), Cursor>>,
     /// The last image uploaded to each window (logical pixels), so exposed
     /// areas can be repainted even while a nested loop (menus, drags) runs.
     pub backing: RefCell<std::collections::HashMap<Window, Backing>>,
@@ -60,7 +60,7 @@ pub struct Backing {
     pub px: Vec<u32>,
     pub w: i32,
     pub h: i32,
-    pub scale: i32,
+    pub scale: platinum::Scale,
 }
 
 impl X {
@@ -111,7 +111,7 @@ impl X {
     }
 
     /// A Platinum pointer cursor (ARGB through RENDER, cached).
-    pub fn cursor(&self, shape: platinum::cursors::Shape, scale: i32) -> Cursor {
+    pub fn cursor(&self, shape: platinum::cursors::Shape, scale: platinum::Scale) -> Cursor {
         if let Some(&c) = self.cursors.borrow().get(&(shape, scale)) {
             return c;
         }
@@ -120,9 +120,9 @@ impl X {
         c
     }
 
-    fn make_cursor(&self, shape: platinum::cursors::Shape, scale: i32) -> Option<Cursor> {
+    fn make_cursor(&self, shape: platinum::cursors::Shape, scale: platinum::Scale) -> Option<Cursor> {
         use x11rb::protocol::render::{self, ConnectionExt as _};
-        let img = platinum::cursors::image(shape, scale);
+        let img = platinum::cursors::image(shape, scale.round());
         let formats = self.conn.render_query_pict_formats().ok()?.reply().ok()?;
         let fmt = formats.formats.iter().find(|f| {
             f.type_ == render::PictType::DIRECT && f.depth == 32 && f.direct.alpha_shift == 24 && f.direct.alpha_mask == 0xFF && f.direct.red_shift == 16 && f.direct.green_shift == 8 && f.direct.blue_shift == 0
@@ -166,8 +166,8 @@ impl X {
         if bk.px.len() != (bk.w * bk.h) as usize {
             return false;
         }
-        let s = bk.scale.max(1);
-        let r = platinum::Rect::new(x / s, y / s, w / s + 2, h / s + 2);
+        let s = bk.scale;
+        let r = platinum::Rect::new(x / s - 1, y / s - 1, w / s + 3, h / s + 3);
         self.put_pixels(win, &bk.px, bk.w, bk.h, r, s);
         true
     }
@@ -184,17 +184,20 @@ impl X {
 
     /// Upload a canvas region (device pixels of the canvas, scaled by
     /// `scale`) to a drawable at (dx, dy) * scale.
-    pub fn put_canvas(&self, drawable: Drawable, c: &Canvas, region: platinum::Rect, scale: i32) {
+    pub fn put_canvas(&self, drawable: Drawable, c: &Canvas, region: platinum::Rect, scale: platinum::Scale) {
         self.put_pixels(drawable, &c.px, c.w, c.h, region, scale);
     }
 
-    pub fn put_pixels(&self, drawable: Drawable, px: &[u32], w: i32, h: i32, region: platinum::Rect, scale: i32) {
+    pub fn put_pixels(&self, drawable: Drawable, px: &[u32], w: i32, h: i32, region: platinum::Rect, scale: platinum::Scale) {
         let r = region.intersect(&platinum::Rect::new(0, 0, w, h));
         if r.is_empty() {
             return;
         }
+        if !scale.is_int() {
+            return self.put_pixels_frac(drawable, px, w, h, r, scale);
+        }
         let gc = self.gc();
-        let s = scale.max(1);
+        let s = scale.round();
         let row_bytes = (r.w * s * 4) as usize;
         let rows_per = ((self.max_req.saturating_sub(64)) / row_bytes.max(1)).max(1) as i32;
         let mut y = 0;
@@ -217,8 +220,73 @@ impl X {
         }
     }
 
+    /// Fractional scales: each screen pixel takes the area of the Platinum
+    /// pixels it covers, so pixel art stays sharp with soft single-pixel
+    /// edges instead of uneven doubled pixels.
+    fn put_pixels_frac(&self, drawable: Drawable, px: &[u32], w: i32, h: i32, r: platinum::Rect, scale: platinum::Scale) {
+        let gc = self.gc();
+        let f = scale.0 as i64; // hundredths
+        // Screen rectangle covering the region.
+        let (dx0, dy0) = ((r.x as i64 * f / 100) as i32, (r.y as i64 * f / 100) as i32);
+        let (dx1, dy1) = (scale.up(r.right()), scale.up(r.bottom()));
+        let (dw, dh) = (dx1 - dx0, dy1 - dy0);
+        if dw <= 0 || dh <= 0 {
+            return;
+        }
+        // Per screen column/row: the source pixel and the weight (0..256)
+        // of the next one.
+        let axis = |d0: i32, n: i32, max: i32| -> Vec<(i32, i32, u32)> {
+            (0..n)
+                .map(|i| {
+                    // Screen pixel [d, d+1) covers source [d/f, (d+1)/f).
+                    let d = (d0 + i) as i64;
+                    let a = d * 100 * 256 / f; // source start, 1/256 px
+                    let b = (d + 1) * 100 * 256 / f;
+                    let i0 = (a >> 8) as i32;
+                    let edge = ((i0 as i64 + 1) << 8).min(b);
+                    let span = (b - a).max(1);
+                    let w1 = ((b - edge).max(0) * 256 / span) as u32;
+                    let i0c = i0.clamp(0, max - 1);
+                    let i1c = (i0 + 1).clamp(0, max - 1);
+                    (i0c, i1c, w1.min(256))
+                })
+                .collect()
+        };
+        let xs = axis(dx0, dw, w);
+        let ys = axis(dy0, dh, h);
+        let mix = |a: u32, b: u32, t: u32| -> u32 {
+            if t == 0 {
+                return a;
+            }
+            if t >= 256 {
+                return b;
+            }
+            let ch = |s: u32| -> u32 { (((a >> s) & 0xFF) * (256 - t) + ((b >> s) & 0xFF) * t) >> 8 };
+            (ch(16) << 16) | (ch(8) << 8) | ch(0)
+        };
+        let row_bytes = (dw * 4) as usize;
+        let rows_per = ((self.max_req.saturating_sub(64)) / row_bytes.max(1)).max(1) as i32;
+        let mut y = 0;
+        while y < dh {
+            let n = rows_per.min(dh - y);
+            let mut data = Vec::with_capacity(row_bytes * n as usize);
+            for yy in y..y + n {
+                let (r0, r1, ty) = ys[yy as usize];
+                let row0 = &px[(r0 * w) as usize..];
+                let row1 = &px[(r1 * w) as usize..];
+                for &(c0, c1, tx) in &xs {
+                    let top = mix(row0[c0 as usize], row0[c1 as usize], tx);
+                    let p = if ty == 0 { top } else { mix(top, mix(row1[c0 as usize], row1[c1 as usize], tx), ty) };
+                    data.extend_from_slice(&[(p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, ((p >> 16) & 0xFF) as u8, 0xFF]);
+                }
+            }
+            let _ = self.conn.put_image(ImageFormat::Z_PIXMAP, drawable, gc, dw as u16, n as u16, dx0 as i16, (dy0 + y) as i16, 0, self.depth, &data);
+            y += n;
+        }
+    }
+
     /// Upload an image (straight alpha, composited over `bg`).
-    pub fn put_image_over(&self, drawable: Drawable, img: &Image, bg: u32, scale: i32) {
+    pub fn put_image_over(&self, drawable: Drawable, img: &Image, bg: u32, scale: platinum::Scale) {
         let px: Vec<u32> = img.px.iter().map(|&p| platinum::canvas::blend(bg, p)).collect();
         self.put_pixels(drawable, &px, img.w, img.h, platinum::Rect::new(0, 0, img.w, img.h), scale);
     }

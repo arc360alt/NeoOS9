@@ -309,6 +309,8 @@ struct Page {
     missing: bool,
     /// Put the keyboard in the Location field on the next draw.
     focus_loc: bool,
+    /// The page was clicked: take the focus away from the address field.
+    blur_loc: bool,
 }
 
 pub struct Browser {
@@ -615,6 +617,7 @@ impl Browser {
             find: String::new(),
             missing: false,
             focus_loc: false,
+            blur_loc: false,
         };
         match helper() {
             Some(h) => {
@@ -775,6 +778,7 @@ impl Browser {
                 "status" => p.status = v.to_string(),
                 "focus" => {
                     p.web_focus = true;
+                    p.blur_loc = true;
                     self.ext.close_popups();
                 }
                 "key" => {
@@ -1212,8 +1216,11 @@ impl App for Browser {
         let c = &mut *ui.c;
         c.fill(Rect::new(0, 0, w, TOP), gray(0xD));
         c.hline(0, w - 1, 0, WHITE);
-        c.hline(0, w - 1, TB_H, gray(9));
-        c.hline(0, w - 1, TB_H + 1, WHITE);
+        // The divider stops short of the logo box (which spans both rows).
+        let tw = TOP - 9;
+        let throb = Rect::new(w - tw - 4, 4, tw, tw);
+        c.hline(0, throb.x - 5, TB_H, gray(9));
+        c.hline(0, throb.x - 5, TB_H + 1, WHITE);
         c.hline(0, w - 1, TOP - 2, gray(9));
         c.hline(0, w - 1, TOP - 1, gray(5));
         let p = &self.pages[i];
@@ -1243,9 +1250,6 @@ impl App for Browser {
                 cmd = Some(id.to_string());
             }
         }
-        // The logo box spans both rows.
-        let tw = TOP - 8;
-        let throb = Rect::new(w - tw - 6, 3, tw, tw);
         paint_throbber(ui.c, throb, self.pages[i].loading, self.pages[i].anim);
         if ui.clicked(throb, 60) {
             go = Some(home_page(ui.cx));
@@ -1408,6 +1412,12 @@ impl App for Browser {
         }
         let field = Rect::new(fx, ly - 1, (right - fx).max(40), 22);
         let p = &mut self.pages[i];
+        if p.blur_loc {
+            p.blur_loc = false;
+            if !p.focus_loc {
+                ui.clear_focus();
+            }
+        }
         if p.focus_loc {
             p.focus_loc = false;
             ui.focus_field(field);

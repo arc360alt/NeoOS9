@@ -12,9 +12,11 @@ pub mod font;
 pub mod frame;
 pub mod icons;
 pub mod menu;
+pub mod scale;
 pub mod sound;
 pub mod theme;
 pub mod widgets;
 
 pub use canvas::{gray, rgb, Canvas, Color, Image, Rect, BLACK, WHITE};
+pub use scale::Scale;
 pub use theme::{Accent, Settings};

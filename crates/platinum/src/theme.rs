@@ -321,8 +321,8 @@ impl Settings {
     pub fn double_click_ms(&self) -> i64 {
         self.int_or("double-click-ms", 400)
     }
-    pub fn scale(&self) -> i32 {
-        self.int_or("scale", 1).clamp(1, 3) as i32
+    pub fn scale(&self) -> crate::Scale {
+        crate::Scale::parse(self.str_or("scale", "1"))
     }
     pub fn smart_scrolling(&self) -> bool {
         self.bool_or("smart-scrolling", true)

@@ -199,10 +199,11 @@ impl MenuBar {
     fn resize_bar(&mut self, cx: &mut Cx) {
         let (w, h) = (self.w, self.bar.h);
         cx.resize(self.win, w, h);
-        let s = cx.scale as u32;
+        let s = cx.scale;
         let a = cx.x.atoms;
-        cx.x.set_cardinals(self.win, a._NET_WM_STRUT, &[0, 0, h as u32 * s, 0]);
-        cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, h as u32 * s, 0, 0, 0, 0, 0, 0, w as u32 * s, 0, 0]);
+        let (h, w) = ((h * s) as u32, (w * s) as u32);
+        cx.x.set_cardinals(self.win, a._NET_WM_STRUT, &[0, 0, h, 0]);
+        cx.x.set_cardinals(self.win, a._NET_WM_STRUT_PARTIAL, &[0, 0, h, 0, 0, 0, 0, 0, 0, w, 0, 0]);
         cx.x.flush();
         cx.redraw(self.win);
     }
@@ -329,7 +330,9 @@ impl MenuBar {
         let x = &cx.x;
         let a = x.atoms;
         let active = x.get_window_prop(x.root, a._NET_ACTIVE_WINDOW).unwrap_or(0);
-        if active != self.active && active != 0 {
+        // Not our own windows (an alert from the menu bar): that would replace
+        // the event mask they need for clicks and keys.
+        if active != self.active && active != 0 && !cx.windows().contains(&active) {
             let _ = x.conn.change_window_attributes(active, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY));
         }
         self.active = active;

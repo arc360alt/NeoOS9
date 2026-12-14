@@ -65,6 +65,7 @@ pub enum Module {
     Network,
     Battery,
     Energy,
+    Session,
 }
 
 pub const ALL: &[(Module, &str, &str)] = &[
@@ -74,6 +75,7 @@ pub const ALL: &[(Module, &str, &str)] = &[
     (Module::Network, "network", "Network"),
     (Module::Battery, "battery", "Battery"),
     (Module::Energy, "energy", "Energy Settings"),
+    (Module::Session, "session", "Log Out"),
 ];
 
 impl Module {
@@ -99,6 +101,7 @@ impl Module {
                 Module::Network => "ext-wifi",
                 Module::Battery => "ext-power",
                 Module::Energy => "ext-power",
+                Module::Session => "cp-users",
             },
             if size > 16 { 32 } else { 16 },
         )?;
@@ -562,7 +565,7 @@ impl Strip {
         let s = ui.cx.scale;
         let (_, mh) = pmenu::menu_size(&items);
         let (rx, top) = ui.to_root(r.x, 0);
-        let ry = if top - mh * s >= self.bar_h * s { top - mh * s + s } else { top + self.d.h * s - s };
+        let ry = if top - mh * s >= self.bar_h * s { top - mh * s + 1 * s } else { top + self.d.h * s - 1 * s };
         ui.popup_menu_at(&items, rx, ry)
     }
 }
@@ -714,6 +717,18 @@ fn module_menu(m: Module) -> Vec<MenuItem> {
             MenuItem::sep(),
             MenuItem::new("mb.builtin:panel:energy", "Energy Saver…"),
         ],
+        Module::Session => {
+            let user = std::env::var("USER").unwrap_or_default();
+            vec![
+                header(&if user.is_empty() { "Log Out".to_string() } else { format!("Logged in as {user}") }),
+                MenuItem::sep(),
+                MenuItem::new("power.logout", "Log Out…"),
+                MenuItem::new("power.restart", "Restart…"),
+                MenuItem::new("power.shutdown", "Shut Down…"),
+                MenuItem::sep(),
+                MenuItem::new("power.sleep", "Sleep"),
+            ]
+        }
     }
 }
 

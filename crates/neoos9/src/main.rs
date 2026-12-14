@@ -3,7 +3,9 @@
 mod admin;
 mod notifyd;
 mod portal;
+mod login;
 mod screenshot;
+mod updater;
 mod apps;
 mod catalog;
 mod fsops;
@@ -18,7 +20,7 @@ mod wm;
 
 fn usage() {
     eprintln!(
-        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n  update        check for and build a new version now (Software Update)\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -32,7 +34,11 @@ fn main() {
         None => (args.get(1).cloned().unwrap_or_default(), args.get(2..).map(|a| a.to_vec()).unwrap_or_default()),
     };
     match cmd.as_str() {
-        "session" => session::run(),
+        "session" => {
+            // A newer build from Software Update, if there is one.
+            updater::exec_newer(&["session".to_string()]);
+            session::run()
+        }
         "wm" => wm::run(),
         "menubar" => menubar::run(),
         "seeker" | "finder" => seeker::run(rest),
@@ -40,6 +46,10 @@ fn main() {
         "choose" => portal::choose(rest),
         "portal" => portal::serve(),
         "notifyd" => notifyd::run(),
+        "power" => catalog::power_main(rest),
+        "update" => updater::update_now(rest),
+        "login-theme" => login::run(rest),
+        "updater" => updater::run_daemon(),
         "screenshot" => screenshot::run(rest),
         "scribe" => apps::scribe::run(rest),
         "calculator" => apps::calculator::run(),

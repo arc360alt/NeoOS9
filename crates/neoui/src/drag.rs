@@ -61,7 +61,7 @@ pub fn run(cx: &mut Cx, img: &Image, hot_x: i32, hot_y: i32) -> DragResult {
                 xs += 1;
             }
             if xs > start {
-                rects.push(Rectangle { x: (start * s) as i16, y: (y * s) as i16, width: ((xs - start) * s) as u16, height: s as u16 });
+                rects.push(Rectangle { x: (start * s) as i16, y: (y * s) as i16, width: ((xs - start) * s) as u16, height: ((y + 1) * s - y * s) as u16 });
             }
         }
     }

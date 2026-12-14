@@ -27,6 +27,8 @@ enum Check {
 pub struct Admin {
     win: WinId,
     dir: PathBuf,
+    /// Restart / shut down / sleep as administrator instead of Seeker.
+    power: Option<String>,
     pass: TextBuf,
     check: Arc<Mutex<Check>>,
     focused: bool,
@@ -110,7 +112,20 @@ pub fn run(args: Vec<String>) {
         let (sw, sh) = (sw / cx.scale, sh / cx.scale);
         let win = cx.open_window(WindowSpec::new("Administrator Password", W, H).kind(WinKind::Dialog).fixed().at((sw - W) / 2, (sh - H) / 3));
         let check = Arc::new(Mutex::new(if neoui::xdg::which("sudo").is_none() { Check::Failed("This needs the sudo command, which isn't installed.".into()) } else { Check::Idle }));
-        Admin { win, dir, pass: TextBuf::new(""), check, focused: false }
+        Admin { win, dir, power: None, pass: TextBuf::new(""), check, focused: false }
+    });
+}
+
+/// Ask for a password to restart, shut down or sleep (when the system
+/// wouldn't do it without one).
+pub fn run_power(action: &str) {
+    let action = action.to_string();
+    neoui::run("Seeker", "NeoOS9-Admin", platinum::icons::icon("cp-keychain", 32), move |cx| {
+        let (sw, sh) = cx.x.screen_size();
+        let (sw, sh) = (sw / cx.scale, sh / cx.scale);
+        let win = cx.open_window(WindowSpec::new("Administrator Password", W, H).kind(WinKind::Dialog).fixed().at((sw - W) / 2, (sh - H) / 3));
+        let check = Arc::new(Mutex::new(if neoui::xdg::which("sudo").is_none() { Check::Failed("This computer only lets an administrator do that, and the sudo command isn't installed.".into()) } else { Check::Idle }));
+        Admin { win, dir: PathBuf::from("/"), power: Some(action), pass: TextBuf::new(""), check, focused: false }
     });
 }
 
@@ -124,11 +139,21 @@ impl Admin {
         self.pass = TextBuf::new("");
         let check = self.check.clone();
         let dir = self.dir.to_string_lossy().to_string();
+        let power = self.power.clone();
         let waker = cx.waker(self.win);
         std::thread::spawn(move || {
-            // Check the password first (sudo -v), then start the root Seeker.
+            // Check the password first (sudo -v), then start the root Seeker
+            // (or do the power action).
+            let cmd: Vec<String> = match &power {
+                Some(a) => {
+                    let (_, admin) = crate::catalog::power_cmds(a);
+                    let c = admin.into_iter().find(|c| neoui::xdg::which(c[0]).is_some()).unwrap_or_else(|| vec!["reboot"]);
+                    c.into_iter().map(String::from).collect()
+                }
+                None => admin_command(&dir),
+            };
             let r = match sudo(&pass, &["-k".into(), "-v".into()], true) {
-                Ok(true) => match sudo(&pass, &admin_command(&dir), false) {
+                Ok(true) => match sudo(&pass, &cmd, power.is_some()) {
                     Ok(_) => Check::Ok,
                     Err(e) => Check::Failed(e),
                 },
@@ -153,14 +178,18 @@ impl App for Admin {
             ui.image(&icon, 20, 18);
         }
         let name = self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".into());
-        let msg = format!("Seeker needs an administrator password to open “{name}”.");
+        let (msg, detail) = match self.power.as_deref() {
+            Some("reboot") => ("To restart, enter an administrator password.".to_string(), "This computer only lets an administrator restart it. Any unsaved work in open applications may be lost."),
+            Some("poweroff") => ("To shut down, enter an administrator password.".to_string(), "This computer only lets an administrator shut it down. Any unsaved work in open applications may be lost."),
+            Some(_) => ("To put the computer to sleep, enter an administrator password.".to_string(), "This computer only lets an administrator put it to sleep."),
+            None => (format!("Seeker needs an administrator password to open “{name}”."), "You'll be able to read and change everything in it. Be careful: changing system files can stop your computer from working."),
+        };
         let mut y = 30;
         for l in f.wrap(&msg, W - 86).iter().take(2) {
             f.draw(ui.c, 66, y, l, BLACK);
             y += 16;
         }
         let small = font::views();
-        let detail = "You'll be able to read and change everything in it. Be careful: changing system files can stop your computer from working.";
         let mut y2 = y + 2;
         for l in small.wrap(detail, W - 86).iter().take(3) {
             small.draw(ui.c, 66, y2, l, BLACK);

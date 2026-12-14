@@ -76,7 +76,7 @@ enum Drag {
 
 struct Wm {
     x: X,
-    s: i32,
+    s: platinum::Scale,
     settings: Settings,
     clients: HashMap<Window, Client>,
     /// Frame/grow window -> client window.
@@ -524,8 +524,8 @@ impl Wm {
                 self.x.root,
                 c.x as i16,
                 c.y as i16,
-                (fw + s) as u16,
-                (fh + s) as u16,
+                (fw + 1 * s) as u16,
+                (fh + 1 * s) as u16,
                 0,
                 WindowClass::INPUT_OUTPUT,
                 self.x.visual,
@@ -652,8 +652,8 @@ impl Wm {
         } else {
             vec![
                 Rectangle { x: 0, y: 0, width: fw as u16, height: fh as u16 },
-                Rectangle { x: fw as i16, y: (2 * s) as i16, width: s as u16, height: (fh - s) as u16 },
-                Rectangle { x: (2 * s) as i16, y: fh as i16, width: (fw - s) as u16, height: s as u16 },
+                Rectangle { x: fw as i16, y: (2 * s) as i16, width: (1 * s) as u16, height: (fh - 1 * s) as u16 },
+                Rectangle { x: (2 * s) as i16, y: fh as i16, width: (fw - 1 * s) as u16, height: (1 * s) as u16 },
             ]
         };
         let _ = self.x.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, c.frame, 0, 0, &rects);
@@ -681,7 +681,7 @@ impl Wm {
         let s = self.s;
         if c.frame != 0 {
             let (fw, fh) = self.frame_size(c);
-            let shadow = if c.fullscreen { 0 } else { s };
+            let shadow = if c.fullscreen { 0 } else { 1 * s };
             let _ = self.x.conn.configure_window(c.frame, &ConfigureWindowAux::new().x(c.x).y(c.y).width((fw + shadow) as u32).height((fh + shadow) as u32));
             let _ = self.x.conn.configure_window(w, &ConfigureWindowAux::new().x(l).y(t).width(c.w.max(1) as u32).height(c.h.max(1) as u32));
             self.shape_frame(c);
@@ -723,8 +723,8 @@ impl Wm {
             return;
         }
         let m = frame::margins(c.style);
-        let lw = (c.w + s - 1) / s + m.left + m.right;
-        let lh = (c.h + s - 1) / s + m.top + m.bottom;
+        let lw = s.div_up(c.w) + m.left + m.right;
+        let lh = s.div_up(c.h) + m.top + m.bottom;
         let active = focused == Some(w) || c.transient_for.is_some() && false;
         let title = c.title.clone();
         let st = FrameState {
@@ -1162,8 +1162,8 @@ impl Wm {
         let m = frame::margins(c.style);
         FrameState {
             style: c.style,
-            w: (c.w + s - 1) / s + m.left + m.right,
-            h: (c.h + s - 1) / s + m.top + m.bottom,
+            w: s.div_up(c.w) + m.left + m.right,
+            h: s.div_up(c.h) + m.top + m.bottom,
             active: self.focused == Some(c.win),
             collapsed: c.collapsed,
             has_close: c.has_close,

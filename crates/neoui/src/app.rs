@@ -154,7 +154,7 @@ pub struct Cx {
     pub settings: Settings,
     pub accent: Accent,
     pub highlight: Color,
-    pub scale: i32,
+    pub scale: platinum::Scale,
     pub app_name: String,
     pub app_class: String,
     pub app_icon: Option<Image>,
@@ -802,8 +802,12 @@ impl<A: App> Runtime<A> {
                     break;
                 }
             }
-            if self.cx.x.conn.poll_for_event().is_err() {
-                break;
+            // Connection still alive? (Keep any event this picks up: losing
+            // an Expose left gray boxes where windows had covered others.)
+            match self.cx.x.conn.poll_for_event() {
+                Err(_) => break,
+                Ok(Some(ev)) => self.cx.x.pending.borrow_mut().push_back(ev),
+                Ok(None) => {}
             }
             let now = Instant::now();
             if let Some(t) = self.cx.timer {
@@ -930,7 +934,7 @@ impl<A: App> Runtime<A> {
             }
             Event::ConfigureNotify(e) => {
                 if let Some(w) = self.wins.get_mut(&e.window) {
-                    let (nw, nh) = (e.width as i32 / scale, e.height as i32 / scale);
+                    let (nw, nh) = (scale.div_round(e.width as i32), scale.div_round(e.height as i32));
                     if nw != w.w || nh != w.h {
                         w.w = nw.max(1);
                         w.h = nh.max(1);
