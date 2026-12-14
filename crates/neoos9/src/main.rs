@@ -56,6 +56,7 @@ fn main() {
         "power" => catalog::power_main(rest),
         "update" => updater::update_now(rest),
         "login-theme" => login::run(rest),
+        "login-theme-update" => updater::run_theme_dialog(),
         "export-art" => login::export_art(rest),
         "print" => printing::run_dialog(rest),
         "splash" => extensions::run_splash(),

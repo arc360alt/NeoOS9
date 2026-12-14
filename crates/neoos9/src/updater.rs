@@ -175,7 +175,127 @@ fn build(commit: &str) -> Result<String, String> {
         std::fs::rename(&tmp, dir.join(n)).map_err(|e| format!("Installing {n}: {e}"))?;
     }
     let _ = std::fs::write(dir.join("commit"), commit);
+    update_login_theme();
     Ok(msg)
+}
+
+/// Where install.sh puts the NeoOS login screen (an SDDM theme).
+pub const THEME_DIR: &str = "/usr/share/sddm/themes/neoos9";
+
+fn new_theme() -> PathBuf {
+    data().join("login-theme")
+}
+
+/// True when any file of the freshly written theme differs from the
+/// installed one.
+fn theme_differs(new: &Path, installed: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(new) else { return false };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            return theme_differs(&p, &installed.join(e.file_name()));
+        }
+        std::fs::read(&p).ok() != std::fs::read(installed.join(e.file_name())).ok()
+    })
+}
+
+/// The login screen lives in /usr/share, so updates can't just replace it:
+/// the new version writes it to our data folder, then it's copied over
+/// as root — quietly when sudo needs no password, otherwise the new
+/// version asks for the password (`neoos9 login-theme-update`).
+fn update_login_theme() {
+    // Only when the NeoOS login screen was installed.
+    if !Path::new(THEME_DIR).join("Main.qml").exists() {
+        return;
+    }
+    let new = new_theme();
+    let _ = std::fs::remove_dir_all(&new);
+    let exe = update_dir().join("neoos9");
+    let written = Command::new(&exe).arg("login-theme").arg(&new).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    if !written || !theme_differs(&new, Path::new(THEME_DIR)) {
+        return;
+    }
+    if copy_login_theme(None).is_err() {
+        let _ = neoui::xdg::spawn(&[exe.to_string_lossy().to_string(), "login-theme-update".into()], None);
+    }
+}
+
+/// Copy the new login screen into place with sudo (`password` None: only
+/// if sudo needs none).
+pub fn copy_login_theme(password: Option<&str>) -> Result<(), String> {
+    let mut c = Command::new("sudo");
+    match password {
+        None => c.arg("-n"),
+        Some(_) => c.args(["-k", "-S", "-p", ""]),
+    };
+    c.args(["cp", "-rT"]).arg(new_theme()).arg(THEME_DIR).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut ch = c.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut i) = ch.stdin.take() {
+        if let Some(p) = password {
+            let _ = writeln!(i, "{p}");
+        }
+    }
+    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        let e = String::from_utf8_lossy(&o.stderr);
+        Err(if e.contains("incorrect password") || e.contains("Sorry") || e.trim().is_empty() { "Sorry, that password isn't right.".into() } else { e.lines().last().unwrap_or("").to_string() })
+    }
+}
+
+/// `neoos9 login-theme-update`: ask for the password to update the login
+/// screen after an update.
+pub fn run_theme_dialog() {
+    use neoui::{App, Cx, Key, Menu, TextBuf, Ui, WinId, WinKind, WindowSpec};
+    use platinum::{font, icons, BLACK};
+    struct Dlg {
+        pass: TextBuf,
+        msg: String,
+        focused: bool,
+    }
+    impl App for Dlg {
+        fn ui(&mut self, ui: &mut Ui) {
+            let w = ui.w;
+            ui.image(&icons::logo(32), 16, 14);
+            font::system().draw(ui.c, 62, 26, "Update the login screen?", BLACK);
+            ui.small(62, 44, "NeoOS was updated. Enter your password to update");
+            ui.small(62, 57, "the login screen to the new version too.");
+            ui.label(62, 92, "Password:");
+            let r = platinum::Rect::new(136, 76, w - 152, 22);
+            if !self.focused {
+                ui.focus_field(r);
+                self.focused = true;
+            }
+            let enter = ui.password_field(r, &mut self.pass).enter;
+            ui.small(62, 116, &self.msg);
+            if ui.button(platinum::Rect::new(w - 196, ui.h - 30, 84, 20), "Not Now") || ui.key(Key::Escape) {
+                ui.cx.quit();
+                return;
+            }
+            if ui.button_ex(platinum::Rect::new(w - 102, ui.h - 30, 86, 20), "Update", true, true) || enter {
+                match copy_login_theme(Some(&self.pass.text)) {
+                    Ok(()) => ui.cx.quit(),
+                    Err(e) => {
+                        self.msg = e;
+                        self.pass.set("");
+                    }
+                }
+            }
+        }
+        fn menus(&mut self, _win: WinId) -> Vec<Menu> {
+            vec![crate::apps::file_menu_close_quit(), neoui::std_menus::edit(false, false, true)]
+        }
+        fn menu(&mut self, cx: &mut Cx, win: WinId, id: &str) {
+            crate::apps::common_menu(cx, win, id, "Software Update", "Keeps NeoOS up to date.");
+        }
+    }
+    neoui::run("Software Update", "NeoOS9-Update", Some(icons::logo(32)), |cx| {
+        let (sw, sh) = cx.x.screen_size();
+        let (sw, sh) = (sw / cx.scale, sh / cx.scale);
+        cx.open_window(WindowSpec::new("Software Update", 420, 170).kind(WinKind::Dialog).fixed().at((sw - 420) / 2, (sh - 170) / 3));
+        Dlg { pass: TextBuf::new(""), msg: String::new(), focused: false }
+    });
 }
 
 /// Only one updater at a time.
