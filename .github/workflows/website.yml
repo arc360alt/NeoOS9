@@ -1,0 +1,46 @@
+# Publishes the website (web/) to the gh-pages branch whenever it changes.
+# In the repository's Settings ▸ Pages, choose "Deploy from a branch",
+# branch gh-pages, folder / (root).
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: website
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the site
+        run: |
+          mkdir -p site
+          cp -r web/. site/
+          # Serve files as-is (no Jekyll processing).
+          touch site/.nojekyll
+
+      - name: Push to gh-pages
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          cd site
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Website from ${SHA::7}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          # The branch only ever holds the latest site.
+          git push -f origin gh-pages
