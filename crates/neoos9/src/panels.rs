@@ -646,6 +646,11 @@ impl Panel {
                     let v = platinum::Scale(steps[sc as usize]).setting();
                     change_settings(ui.cx, |s| s.set("scale", &v));
                     self.status = "Log out and back in for the new size to take full effect.".into();
+                    // Offer to use the size on the login screen too (once).
+                    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if std::path::Path::new(crate::updater::THEME_DIR).join("Main.qml").exists() && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let _ = xdg::spawn(&crate::catalog::argv("login-theme-update"), None);
+                    }
                 }
                 let shown = platinum::Scale(steps[sc as usize]).label();
                 ui.label_bold(px + 110 + sw + 12, y + 14, &shown);

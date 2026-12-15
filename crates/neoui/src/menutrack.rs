@@ -251,6 +251,20 @@ fn snd(u: Ui) {
     platinum::sound::ui(u);
 }
 
+thread_local! {
+    /// Menus from a title switch, closed once the next menu is open.
+    static LEFTOVER: std::cell::RefCell<Vec<Window>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Close menus left open by a title switch (call when menu tracking ends
+/// without opening another).
+pub fn close_leftovers(x: &X) {
+    for w in LEFTOVER.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+        let _ = x.conn.destroy_window(w);
+    }
+    x.flush();
+}
+
 pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
     let s = opts.scale;
     let accent = opts.accent;
@@ -279,6 +293,7 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = x.conn.grab_keyboard(false, grab_win, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+    close_leftovers(x);
     x.flush();
 
     let opened = Instant::now();
@@ -566,7 +581,14 @@ pub fn track(x: &X, items: &[MenuItem], opts: TrackOpts) -> TrackResult {
             other => x.pending.borrow_mut().push_back(other),
         }
     }
-    finish(levels, x);
+    if matches!(result, TrackResult::Switch(..)) {
+        // Keep this menu up until the next one is open (no flash of what's
+        // underneath, and the pointer grab moves straight across).
+        LEFTOVER.with(|l| l.borrow_mut().extend(levels.into_iter().map(|lv| lv.win)));
+    } else {
+        finish(levels, x);
+        close_leftovers(x);
+    }
     match result {
         TrackResult::Chosen(_) => {}
         TrackResult::Cancelled => snd(Ui::MenuClose),

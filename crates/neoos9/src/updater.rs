@@ -259,8 +259,8 @@ pub fn run_theme_dialog() {
             let w = ui.w;
             ui.image(&icons::logo(32), 16, 14);
             font::system().draw(ui.c, 62, 26, "Update the login screen?", BLACK);
-            ui.small(62, 44, "NeoOS was updated. Enter your password to update");
-            ui.small(62, 57, "the login screen to the new version too.");
+            ui.small(62, 44, "Enter your password to bring the login screen up to");
+            ui.small(62, 57, "date with this version of NeoOS and your settings.");
             ui.label(62, 92, "Password:");
             let r = platinum::Rect::new(136, 76, w - 152, 22);
             if !self.focused {
@@ -274,6 +274,10 @@ pub fn run_theme_dialog() {
                 return;
             }
             if ui.button_ex(platinum::Rect::new(w - 102, ui.h - 30, 86, 20), "Update", true, true) || enter {
+                // Written now, so it has the latest settings (interface size).
+                let new = new_theme();
+                let _ = std::fs::remove_dir_all(&new);
+                let _ = crate::login::write_theme(&new);
                 match copy_login_theme(Some(&self.pass.text)) {
                     Ok(()) => ui.cx.quit(),
                     Err(e) => {

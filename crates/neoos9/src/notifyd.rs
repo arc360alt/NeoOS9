@@ -300,6 +300,11 @@ impl Notifyd {
 
     fn invoke(&mut self, cx: &mut Cx, id: u32, key: &str) {
         let _ = self.conn.emit_signal(None::<&str>, PATH, IFACE, "ActionInvoked", &(id, key));
+        // Software Update's "Log Out Now": done here, so it works even if
+        // the updater that sent it isn't listening any more.
+        if key == "logout" && self.shown.iter().any(|s| s.note.id == id && s.note.app == "Software Update") {
+            crate::catalog::log_out(&cx.x);
+        }
         let resident = self.shown.iter().find(|s| s.note.id == id).map(|s| s.note.resident).unwrap_or(false);
         if !resident {
             self.remove(cx, id, 2);

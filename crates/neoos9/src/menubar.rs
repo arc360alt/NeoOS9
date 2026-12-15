@@ -731,6 +731,7 @@ impl MenuBar {
                 TrackResult::Cancelled => break,
             }
         }
+        neoui::menutrack::close_leftovers(&cx.x);
         let _ = cx.x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
         self.open = None;
         self.paint_now(cx);

@@ -1635,6 +1635,10 @@ impl Folder {
         let cr = self.content_rect(w, h);
         let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() < CELL_W - 10 && (a.1 - b.1).abs() < CELL_H - 10;
         let mut taken: Vec<(i32, i32)> = self.items.iter().filter(|i| !keys.contains(&i.key)).filter_map(|i| self.pos.get(&i.key).copied()).collect();
+        // A fixed order (top-right first, column by column), so icons never
+        // swap or bump each other differently from one run to the next.
+        let mut keys: Vec<&String> = keys.iter().collect();
+        keys.sort_by_key(|k| self.pos.get(*k).map(|p| (-p.0, p.1)).unwrap_or((i32::MAX, i32::MAX)));
         for k in keys {
             let Some(&p) = self.pos.get(k) else { continue };
             let mut best: Option<(i32, (i32, i32))> = None;
@@ -1678,7 +1682,9 @@ impl Folder {
             }
         }
         self.size = (w, h);
-        let snap = snap_to_grid();
+        // Re-snap everything only when the size really changed; at login
+        // (same size) just bring back icons that are off screen.
+        let snap = snap_to_grid() && (ow, oh) != (w, h);
         let off: Vec<String> = self
             .pos
             .iter()

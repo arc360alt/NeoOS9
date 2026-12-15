@@ -83,6 +83,22 @@ fn session_names() -> Vec<String> {
     v
 }
 
+/// The user's interface size, for the login screen. Under sudo (install.sh)
+/// it's read from the user who ran it, not root.
+fn ui_scale() -> String {
+    let user = std::env::var("SUDO_USER").ok().filter(|_| unsafe { libc::getuid() } == 0);
+    if let Some(u) = user {
+        let home = std::ffi::CString::new(u.clone()).ok().and_then(|c| unsafe {
+            let pw = libc::getpwnam(c.as_ptr());
+            (!pw.is_null()).then(|| std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().to_string())
+        });
+        let home = home.unwrap_or(format!("/home/{u}"));
+        let text = std::fs::read_to_string(Path::new(&home).join(".config/neoos9/settings.conf")).unwrap_or_default();
+        return text.lines().find_map(|l| l.strip_prefix("scale=")).map(|v| v.trim().to_string()).unwrap_or_else(|| "1".into());
+    }
+    platinum::Settings::load().scale().setting()
+}
+
 pub fn write_theme(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let sys = font::system();
@@ -201,7 +217,7 @@ pub fn write_theme(dir: &Path) -> std::io::Result<()> {
         dir.join("metadata.desktop"),
         "[SddmGreeterTheme]\nName=NeoOS 9\nDescription=The NeoOS 9 Platinum login screen\nAuthor=NeoOS\nType=sddm-theme\nVersion=1.0\nMainScript=Main.qml\nConfigFile=theme.conf\nTheme-Id=neoos9\nTheme-API=2.0\nQtVersion=6\n",
     )?;
-    std::fs::write(dir.join("theme.conf"), "[General]\n")?;
+    std::fs::write(dir.join("theme.conf"), format!("[General]\nuiScale={}\n", ui_scale()))?;
     Ok(())
 }
 
@@ -223,7 +239,9 @@ Rectangle {
     id: root
     color: "#6666cc"
     // Platinum pixels are doubled (tripled…) on big screens.
-    property int px: Math.max(1, Math.floor(Math.min(width / 1024, height / 720)))
+    // The interface size chosen in NeoOS (Appearance ▸ Options); without
+    // one, pixels are doubled (tripled…) on big screens.
+    property real px: Number(config.uiScale) > 0 ? Number(config.uiScale) : Math.max(1, Math.floor(Math.min(width / 1024, height / 720)))
     property int sessionIndex: sessionModel.lastIndex >= 0 ? sessionModel.lastIndex : 0
     property bool busy: false
     property bool wrong: false
