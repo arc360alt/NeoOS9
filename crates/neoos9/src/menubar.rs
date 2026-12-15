@@ -486,7 +486,7 @@ impl MenuBar {
             MenuItem::new("mb.hide", &format!("Hide {}", self.info.name)).key("H").enabled(self.active != 0 && !self.active_desktop),
             MenuItem::new("mb.hide_others", "Hide Others"),
             MenuItem::new("mb.show_all", "Show All").enabled(!hidden.is_empty()),
-            MenuItem::new("mb.switcher", "Show Application Switcher"),
+            MenuItem::new("mb.switcher", if self.switcher.is_some() { "Hide Application Switcher" } else { "Show Application Switcher" }),
             MenuItem::sep(),
         ];
         let mut targets = vec![];
@@ -566,9 +566,9 @@ impl MenuBar {
 
     /// Open the Application Switcher palette near (x, y) (logical).
     fn open_switcher(&mut self, cx: &mut Cx, x: i32, y: i32) {
-        if let Some(w) = self.switcher {
-            cx.x.wm_request(w, cx.x.atoms._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
-            cx.x.flush();
+        // A toggle: showing it again hides it.
+        if let Some(w) = self.switcher.take() {
+            cx.close(w);
             return;
         }
         let n = self.application_menu(cx).1.len().max(1) as i32;
