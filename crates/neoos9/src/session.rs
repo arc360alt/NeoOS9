@@ -39,13 +39,24 @@ pub fn tear_free_outputs() -> Vec<(String, String)> {
     v
 }
 
+/// TearFree is on by default only with AMD graphics (amdgpu/radeon), where
+/// it works well. On Intel (and others) the modesetting driver's TearFree
+/// can stutter and glitch on low-power chips, so it's left to the driver
+/// unless turned on in Monitors.
+fn tear_free_default() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/drm") else { return false };
+    rd.flatten().any(|e| {
+        std::fs::read_link(e.path().join("device/driver")).ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string())).map(|d| d == "amdgpu" || d == "radeon").unwrap_or(false)
+    })
+}
+
 /// Turn tear-free drawing on (or back to the driver's default) on every
 /// display that supports it; only outputs that need changing are touched.
 /// The "tear-free" setting, on unless turned off in Monitors.
 pub fn apply_tear_free() {
     static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one_at_a_time = BUSY.lock();
-    let want = if platinum::Settings::load().bool_or("tear-free", true) { "on" } else { "auto" };
+    let want = if platinum::Settings::load().bool_or("tear-free", tear_free_default()) { "on" } else { "auto" };
     for (o, val) in tear_free_outputs() {
         if val != want {
             let _ = Command::new("xrandr").args(["--output", &o, "--set", "TearFree", want]).stdout(Stdio::null()).stderr(Stdio::null()).status();

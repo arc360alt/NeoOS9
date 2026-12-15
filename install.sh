@@ -174,6 +174,35 @@ amd_x_driver() {
     echo "(It's used from the next time you log in.)"
 }
 
+# Intel graphics: the stock modesetting driver can't do tear-free drawing
+# and lags on low-power chips; the Intel X driver does both better.
+intel_x_driver() {
+    intel=0
+    for d in /sys/class/drm/card*/device/driver; do
+        [ "$(basename "$(readlink "$d" 2>/dev/null)")" = i915 ] && intel=1
+    done
+    [ "$intel" = 1 ] || return 0
+    echo "Intel graphics found: installing the Intel X driver (for smooth, tear-free windows)…"
+    if command -v pacman >/dev/null 2>&1; then
+        $PSUDO pacman -S --needed --noconfirm xf86-video-intel
+    elif command -v apt-get >/dev/null 2>&1; then
+        $PSUDO apt-get install -y xserver-xorg-video-intel
+    elif command -v dnf >/dev/null 2>&1; then
+        $PSUDO dnf install -y xorg-x11-drv-intel
+    elif command -v xbps-install >/dev/null 2>&1; then
+        $PSUDO xbps-install -y xf86-video-intel
+    elif command -v zypper >/dev/null 2>&1; then
+        $PSUDO zypper --non-interactive install xf86-video-intel
+    fi || { echo "(The Intel X driver could not be installed.)"; return 0; }
+    # Its tear-free mode is set in the X config (not changeable later).
+    conf=/etc/X11/xorg.conf.d/20-intel.conf
+    if [ ! -e "$conf" ]; then
+        $PSUDO mkdir -p /etc/X11/xorg.conf.d
+        printf 'Section "Device"\n    Identifier "Intel Graphics"\n    Driver "intel"\n    Option "TearFree" "true"\nEndSection\n' | $PSUDO tee "$conf" >/dev/null
+    fi
+    echo "(It's used from the next time you restart.)"
+}
+
 install_deps() {
     [ "$DEPS" = 1 ] || return 0
     PSUDO=""
@@ -215,6 +244,7 @@ install_deps() {
         echo "(Unknown package manager: install Rust, WebKitGTK 4.1, xrandr, NetworkManager, playerctl, ffmpeg and udisks2 yourself.)"
     fi
     amd_x_driver
+    intel_x_driver
     # Turn on the services that need it (systemd; other inits: by hand).
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         $PSUDO systemctl enable NetworkManager >/dev/null 2>&1 || true

@@ -961,6 +961,7 @@ impl Panel {
                     std::thread::spawn(crate::session::apply_tear_free);
                 }
             }
+            None if std::fs::read_to_string("/etc/X11/xorg.conf.d/20-intel.conf").map(|c| c.contains("TearFree")).unwrap_or(false) => ui.small(16, 214, "Tear-free drawing is on (set by the Intel driver)."),
             None => ui.small(16, 214, "Tear-free drawing isn't available with this display driver."),
         }
         // Other displays: where they sit next to the main one.
