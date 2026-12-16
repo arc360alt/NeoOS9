@@ -961,8 +961,24 @@ impl Panel {
                     std::thread::spawn(crate::session::apply_tear_free);
                 }
             }
-            None if std::fs::read_to_string("/etc/X11/xorg.conf.d/20-intel.conf").map(|c| c.contains("TearFree")).unwrap_or(false) => ui.small(16, 214, "Tear-free drawing is on (set by the Intel driver)."),
-            None => ui.small(16, 214, "Tear-free drawing isn't available with this display driver."),
+            None => {
+                // The Intel X driver sets it in its config file instead.
+                let conf = std::fs::read_to_string(crate::updater::INTEL_CONF).map(|c| c.contains("TearFree")).unwrap_or(false);
+                let intel_gpu = std::fs::read_dir("/sys/class/drm").map(|rd| rd.flatten().any(|e| std::fs::read_link(e.path().join("device/driver")).map(|p| p.ends_with("i915")).unwrap_or(false))).unwrap_or(false);
+                let driver_installed = ["/usr/lib/xorg/modules/drivers/intel_drv.so", "/usr/lib64/xorg/modules/drivers/intel_drv.so"].iter().any(|p| std::path::Path::new(p).exists());
+                if conf {
+                    ui.small(16, 214, "Tear-free drawing is set in the Intel driver (after a restart).");
+                } else if intel_gpu && driver_installed {
+                    ui.small(16, 214, "Use the Intel driver's tear-free drawing (needs a restart).");
+                    if ui.button(Rect::new(w - 126, 200, 110, 20), "Turn On…") {
+                        let _ = xdg::spawn(&crate::catalog::argv("intel-tear-free"), None);
+                    }
+                } else if intel_gpu {
+                    ui.small(16, 214, "Install the Intel X driver (xf86-video-intel) for tear-free drawing.");
+                } else {
+                    ui.small(16, 214, "Tear-free drawing isn't available with this display driver.");
+                }
+            }
         }
         // Other displays: where they sit next to the main one.
         let o = &self.outputs[self.out_sel];

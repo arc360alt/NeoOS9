@@ -223,16 +223,34 @@ fn update_login_theme() {
 /// Copy the new login screen into place with sudo (`password` None: only
 /// if sudo needs none).
 pub fn copy_login_theme(password: Option<&str>) -> Result<(), String> {
+    let (src, dst) = (new_theme().to_string_lossy().to_string(), THEME_DIR.to_string());
+    sudo(password, &["cp", "-rT", &src, &dst], None)
+}
+
+/// The Intel X driver's tear-free setting (read when X starts).
+pub const INTEL_CONF: &str = "/etc/X11/xorg.conf.d/20-intel.conf";
+
+pub fn write_intel_conf(password: Option<&str>) -> Result<(), String> {
+    let conf = "Section \"Device\"\n    Identifier \"Intel Graphics\"\n    Driver \"intel\"\n    Option \"TearFree\" \"true\"\nEndSection\n";
+    sudo(password, &["sh", "-c", &format!("mkdir -p /etc/X11/xorg.conf.d && cat > {INTEL_CONF}")], Some(conf))
+}
+
+/// Run a command as root with sudo (`password` None: only if sudo needs
+/// none); `input` goes to its standard input.
+fn sudo(password: Option<&str>, args: &[&str], input: Option<&str>) -> Result<(), String> {
     let mut c = Command::new("sudo");
     match password {
         None => c.arg("-n"),
         Some(_) => c.args(["-k", "-S", "-p", ""]),
     };
-    c.args(["cp", "-rT"]).arg(new_theme()).arg(THEME_DIR).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    c.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut ch = c.spawn().map_err(|e| e.to_string())?;
     if let Some(mut i) = ch.stdin.take() {
         if let Some(p) = password {
             let _ = writeln!(i, "{p}");
+        }
+        if let Some(t) = input {
+            let _ = i.write_all(t.as_bytes());
         }
     }
     let o = ch.wait_with_output().map_err(|e| e.to_string())?;
@@ -246,10 +264,11 @@ pub fn copy_login_theme(password: Option<&str>) -> Result<(), String> {
 
 /// `neoos9 login-theme-update`: ask for the password to update the login
 /// screen after an update.
-pub fn run_theme_dialog() {
+pub fn run_theme_dialog(intel: bool) {
     use neoui::{App, Cx, Key, Menu, TextBuf, Ui, WinId, WinKind, WindowSpec};
     use platinum::{font, icons, BLACK};
     struct Dlg {
+        intel: bool,
         pass: TextBuf,
         msg: String,
         focused: bool,
@@ -258,9 +277,14 @@ pub fn run_theme_dialog() {
         fn ui(&mut self, ui: &mut Ui) {
             let w = ui.w;
             ui.image(&icons::logo(32), 16, 14);
-            font::system().draw(ui.c, 62, 26, "Update the login screen?", BLACK);
-            ui.small(62, 44, "Enter your password to bring the login screen up to");
-            ui.small(62, 57, "date with this version of NeoOS and your settings.");
+            let (title, l1, l2) = if self.intel {
+                ("Turn on tear-free drawing?", "Enter your password to set the Intel driver to draw", "without tearing. It takes effect after a restart.")
+            } else {
+                ("Update the login screen?", "Enter your password to bring the login screen up to", "date with this version of NeoOS and your settings.")
+            };
+            font::system().draw(ui.c, 62, 26, title, BLACK);
+            ui.small(62, 44, l1);
+            ui.small(62, 57, l2);
             ui.label(62, 92, "Password:");
             let r = platinum::Rect::new(136, 76, w - 152, 22);
             if !self.focused {
@@ -275,10 +299,15 @@ pub fn run_theme_dialog() {
             }
             if ui.button_ex(platinum::Rect::new(w - 102, ui.h - 30, 86, 20), "Update", true, true) || enter {
                 // Written now, so it has the latest settings (interface size).
-                let new = new_theme();
-                let _ = std::fs::remove_dir_all(&new);
-                let _ = crate::login::write_theme(&new);
-                match copy_login_theme(Some(&self.pass.text)) {
+                let r = if self.intel {
+                    write_intel_conf(Some(&self.pass.text))
+                } else {
+                    let new = new_theme();
+                    let _ = std::fs::remove_dir_all(&new);
+                    let _ = crate::login::write_theme(&new);
+                    copy_login_theme(Some(&self.pass.text))
+                };
+                match r {
                     Ok(()) => ui.cx.quit(),
                     Err(e) => {
                         self.msg = e;
@@ -298,7 +327,7 @@ pub fn run_theme_dialog() {
         let (sw, sh) = cx.x.screen_size();
         let (sw, sh) = (sw / cx.scale, sh / cx.scale);
         cx.open_window(WindowSpec::new("Software Update", 420, 170).kind(WinKind::Dialog).fixed().at((sw - 420) / 2, (sh - 170) / 3));
-        Dlg { pass: TextBuf::new(""), msg: String::new(), focused: false }
+        Dlg { intel, pass: TextBuf::new(""), msg: String::new(), focused: false }
     });
 }
 
