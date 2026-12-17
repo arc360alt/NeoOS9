@@ -402,7 +402,7 @@ fn is_picture(p: &Path) -> bool {
     neoui::xdg::file_kind(p).0 == "picture"
 }
 
-fn load_picture(p: &Path) -> Option<Image> {
+pub(crate) fn load_picture(p: &Path) -> Option<Image> {
     if let Some(i) = neoui::xdg::load_image(p, 1024) {
         return Some(i);
     }

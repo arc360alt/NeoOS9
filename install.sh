@@ -214,32 +214,32 @@ install_deps() {
             dbus xdg-desktop-portal xdg-desktop-portal-gtk xdg-user-dirs libnotify \
             networkmanager playerctl ffmpeg alsa-utils libpulse udisks2 polkit glib2 \
             curl unzip fontconfig ttf-dejavu sddm qt6-declarative \
-            bluez bluez-utils cups gvfs gvfs-smb xorg-setxkbmap || echo "(Some packages could not be installed.)"
+            bluez bluez-utils cups gvfs gvfs-smb xorg-setxkbmap flatpak libarchive dosfstools exfatprogs ntfs-3g poppler xclip || echo "(Some packages could not be installed.)"
     elif command -v apt-get >/dev/null 2>&1; then
         $PSUDO apt-get update
         $PSUDO apt-get install -y build-essential git cargo rustc pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
             xserver-xorg x11-xserver-utils xinit xserver-xephyr dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk \
             xdg-user-dirs libnotify-bin network-manager playerctl ffmpeg alsa-utils pulseaudio-utils udisks2 \
             policykit-1 libglib2.0-bin curl unzip fontconfig fonts-dejavu sddm qml6-module-qtquick \
-            bluez cups gvfs gvfs-backends x11-xkb-utils || echo "(Some packages could not be installed.)"
+            bluez cups gvfs gvfs-backends x11-xkb-utils flatpak libarchive-tools dosfstools exfatprogs ntfs-3g poppler-utils xclip || echo "(Some packages could not be installed.)"
     elif command -v dnf >/dev/null 2>&1; then
         $PSUDO dnf install -y gcc make git cargo rust pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
             xorg-x11-server-Xorg xrandr xset xrdb xinit xorg-x11-server-Xephyr dbus-x11 xdg-desktop-portal \
             xdg-desktop-portal-gtk xdg-user-dirs libnotify NetworkManager playerctl ffmpeg-free alsa-utils \
             pulseaudio-utils udisks2 polkit glib2 curl unzip fontconfig dejavu-sans-fonts sddm \
-            bluez cups gvfs gvfs-smb setxkbmap || echo "(Some packages could not be installed.)"
+            bluez cups gvfs gvfs-smb setxkbmap flatpak bsdtar dosfstools exfatprogs ntfs-3g poppler-utils xclip || echo "(Some packages could not be installed.)"
     elif command -v xbps-install >/dev/null 2>&1; then
         $PSUDO xbps-install -Sy base-devel git cargo rust pkg-config gtk+3-devel libwebkit2gtk41-devel \
             xorg-server xrandr xset xrdb xinit xorg-server-xephyr dbus xdg-desktop-portal xdg-desktop-portal-gtk \
             xdg-user-dirs libnotify NetworkManager playerctl ffmpeg alsa-utils pulseaudio-utils udisks2 polkit \
             glib curl unzip fontconfig dejavu-fonts-ttf sddm \
-            bluez cups gvfs gvfs-smb setxkbmap || echo "(Some packages could not be installed.)"
+            bluez cups gvfs gvfs-smb setxkbmap flatpak bsdtar dosfstools exfatprogs ntfs-3g poppler-utils xclip || echo "(Some packages could not be installed.)"
     elif command -v zypper >/dev/null 2>&1; then
         $PSUDO zypper --non-interactive install gcc make git cargo rust pkg-config gtk3-devel webkit2gtk3-devel \
             xorg-x11-server xrandr xset xrdb xinit xorg-x11-server-Xephyr dbus-1-x11 xdg-desktop-portal \
             xdg-desktop-portal-gtk xdg-user-dirs libnotify-tools NetworkManager playerctl ffmpeg alsa-utils \
             pulseaudio-utils udisks2 polkit glib2-tools curl unzip fontconfig dejavu-fonts sddm \
-            bluez cups gvfs gvfs-backends setxkbmap || echo "(Some packages could not be installed.)"
+            bluez cups gvfs gvfs-backends setxkbmap flatpak bsdtar dosfstools exfatprogs ntfs-3g poppler-tools xclip || echo "(Some packages could not be installed.)"
     else
         echo "(Unknown package manager: install Rust, WebKitGTK 4.1, xrandr, NetworkManager, playerctl, ffmpeg and udisks2 yourself.)"
     fi

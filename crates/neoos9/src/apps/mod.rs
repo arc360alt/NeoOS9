@@ -1,8 +1,12 @@
 //! The applications and accessories that come with NeoOS 9.
 
 pub mod about;
+pub mod appstore;
+pub mod archive;
 pub mod calculator;
+pub mod calendar;
 pub mod clock;
+pub mod diskutil;
 pub mod keycaps;
 pub mod launcher;
 pub mod markdown;
@@ -10,7 +14,10 @@ pub mod browser;
 pub mod media;
 pub mod notepad;
 pub mod puzzle;
+pub mod quickfind;
+pub mod quicklook;
 pub mod scribe;
+pub mod sherlock;
 pub mod stickies;
 pub mod terminal;
 
@@ -115,4 +122,39 @@ pub fn notify(app: &str, icon: &str, summary: &str, body: &str) {
         "Notify",
         &(app, 0u32, icon, summary, body, Vec::<&str>::new(), hints, -1i32),
     );
+}
+
+/// Recently used documents (the shared freedesktop list other programs
+/// keep, ~/.local/share/recently-used.xbel), newest first.
+pub fn recent_files() -> Vec<std::path::PathBuf> {
+    let p = neoui::xdg::data_dirs().into_iter().next().unwrap_or_default().join("recently-used.xbel");
+    let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
+    let mut v: Vec<(String, std::path::PathBuf)> = vec![];
+    for chunk in text.split("<bookmark ").skip(1) {
+        let attr = |name: &str| chunk.split(&format!("{name}=\"")).nth(1).and_then(|s| s.split('"').next()).map(String::from);
+        let Some(href) = attr("href") else { continue };
+        let Some(path) = href.strip_prefix("file://") else { continue };
+        let decoded = percent_decode(path);
+        v.push((attr("modified").unwrap_or_default(), std::path::PathBuf::from(decoded)));
+    }
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, p)| p).take(200).collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }

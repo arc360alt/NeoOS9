@@ -237,7 +237,7 @@ pub fn write_intel_conf(password: Option<&str>) -> Result<(), String> {
 
 /// Run a command as root with sudo (`password` None: only if sudo needs
 /// none); `input` goes to its standard input.
-fn sudo(password: Option<&str>, args: &[&str], input: Option<&str>) -> Result<(), String> {
+pub(crate) fn sudo(password: Option<&str>, args: &[&str], input: Option<&str>) -> Result<(), String> {
     let mut c = Command::new("sudo");
     match password {
         None => c.arg("-n"),

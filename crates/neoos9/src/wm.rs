@@ -97,6 +97,8 @@ struct Wm {
     esc_keys: Vec<u8>,
     /// S, for Super+Shift+S (the screenshot tool).
     s_keys: Vec<u8>,
+    /// Space, for Super+Space (Quick Find).
+    space_keys: Vec<u8>,
     /// Volume and brightness keys: keycode -> action.
     media_keys: Vec<(u8, &'static str)>,
     hidden_classes: Vec<String>,
@@ -145,6 +147,7 @@ pub fn run() {
     let f4_keys = km.keycodes_for(0xFFC1);
     let esc_keys = km.keycodes_for(0xFF1B);
     let s_keys = km.keycodes_for(0x73);
+    let space_keys = km.keycodes_for(0x20);
     let media_keys = media_keys(&km);
     drop(km);
     let mut wm = Wm {
@@ -167,6 +170,7 @@ pub fn run() {
         f4_keys,
         esc_keys,
         s_keys,
+        space_keys,
         media_keys,
         hidden_classes: vec![],
     };
@@ -271,6 +275,10 @@ impl Wm {
             for &k in &self.s_keys {
                 // Super+Shift+S: take a screenshot.
                 let _ = c.grab_key(true, root, ModMask::from(0x41u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+            }
+            for &k in &self.space_keys {
+                // Super+Space: Quick Find.
+                let _ = c.grab_key(true, root, ModMask::from(0x40u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
             }
         }
     }
@@ -1709,6 +1717,11 @@ impl Wm {
             let _ = neoui::xdg::spawn(&[exe, "screenshot".into()], None);
             return;
         }
+        if self.space_keys.contains(&e.detail) && st & 0x40 != 0 {
+            let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
+            let _ = neoui::xdg::spawn(&[exe, "quickfind".into()], None);
+            return;
+        }
         let ke = self.x.keymap.borrow().translate(e.detail, u16::from(e.state));
         let m = ke.mods;
         match ke.key {
@@ -1862,6 +1875,7 @@ impl Wm {
                     self.f4_keys = km.keycodes_for(0xFFC1);
                     self.esc_keys = km.keycodes_for(0xFF1B);
                     self.s_keys = km.keycodes_for(0x73);
+                    self.space_keys = km.keycodes_for(0x20);
                     self.media_keys = media_keys(&km);
                     drop(km);
                     self.grab_keys();

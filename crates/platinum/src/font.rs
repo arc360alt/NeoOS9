@@ -360,6 +360,7 @@ impl Font {
 
     fn draw_glyph(&self, cv: &mut Canvas, g: &Glyph, x: i32, baseline: i32, color: Color, italic: bool) {
         let x = x + g.left;
+        let color = crate::canvas::ink(color);
         if !g.alpha.is_empty() {
             let rgb = color & 0x00FF_FFFF;
             for j in 0..g.rows.len() {
@@ -368,7 +369,7 @@ impl Font {
                 for i in 0..g.w as usize {
                     let a = g.alpha[j * g.w as usize + i] as u32;
                     if a > 0 {
-                        cv.put(x + i as i32 + shift, y, a << 24 | rgb);
+                        cv.put_raw(x + i as i32 + shift, y, a << 24 | rgb);
                     }
                 }
             }
@@ -381,7 +382,7 @@ impl Font {
             let shift = if italic { -(g.top + j as i32) / 2 } else { 0 };
             for (i, &b) in row.iter().enumerate() {
                 if b {
-                    cv.put(x + i as i32 + shift, y, color);
+                    cv.put_raw(x + i as i32 + shift, y, color);
                 }
             }
         }

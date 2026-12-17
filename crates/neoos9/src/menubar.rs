@@ -934,6 +934,8 @@ impl App for MenuBar {
         let now = Instant::now();
         if now >= self.clock_due {
             cx.redraw(self.win);
+            // Calendar reminders (checked once a minute, off the UI thread).
+            std::thread::spawn(crate::apps::calendar::check_reminders);
             let tm = local_tm();
             let ms = if cx.settings.clock_seconds() { 1000 - (now_ms() % 1000) } else { (60 - tm.tm_sec as u64) * 1000 };
             self.clock_due = now + std::time::Duration::from_millis(ms.max(200));

@@ -17,6 +17,53 @@ pub const fn rgb_hex(v: u32) -> Color {
 pub const BLACK: Color = gray(0);
 pub const WHITE: Color = gray(15);
 
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Dark mode ("Graphite Night"): drawing colours are remapped as they're
+/// drawn, so every Platinum surface and line turns dark without each
+/// widget knowing. Images (icons, pictures, patterns) are left alone.
+pub fn set_dark(on: bool) {
+    DARK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The colour actually drawn for `c` (only opaque colours change, so
+/// translucent shadows stay dark).
+#[inline]
+pub fn ink(c: Color) -> Color {
+    if c >> 24 != 255 || !is_dark() {
+        return c;
+    }
+    let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    // Dark "ink" greys (text, outlines) turn light; light surface greys
+    // turn dark but keep their order, so bevels still look raised.
+    let grey = |v: u32| -> u32 {
+        if v <= 0x88 {
+            0xD8 - v * 0x68 / 0x88
+        } else {
+            0x1E + (v.max(0x99) - 0x99) * 0x46 / 0x66
+        }
+    };
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    if spread <= 0x18 {
+        let v = grey(luma(c));
+        // Keep a faint tint.
+        let t = |ch: u32| (v as i32 + (ch as i32 - luma(c) as i32) / 2).clamp(0, 255) as u32;
+        return 0xFF00_0000 | t(r) << 16 | t(g) << 8 | t(b);
+    }
+    // Light colours (highlights, tints) are dimmed; strong ones stay.
+    let l = luma(c);
+    if l > 0xA0 {
+        let f = grey(l) + 0x28;
+        let sc = |ch: u32| (ch * f / l).min(255);
+        return 0xFF00_0000 | sc(r) << 16 | sc(g) << 8 | sc(b);
+    }
+    c
+}
+
 pub fn alpha(c: Color) -> u32 {
     c >> 24
 }
@@ -332,6 +379,12 @@ impl Canvas {
 
     #[inline]
     pub fn put(&mut self, x: i32, y: i32, c: Color) {
+        self.put_raw(x, y, ink(c));
+    }
+
+    /// `put` without dark-mode remapping (for colours already mapped).
+    #[inline]
+    pub fn put_raw(&mut self, x: i32, y: i32, c: Color) {
         let x = x + self.ox;
         let y = y + self.oy;
         if self.clip.contains(x, y) {
@@ -351,6 +404,7 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, r: Rect, c: Color) {
+        let c = ink(c);
         let d = r.offset(self.ox, self.oy).intersect(&self.clip);
         if d.is_empty() {
             return;
@@ -370,7 +424,7 @@ impl Canvas {
     }
 
     pub fn clear(&mut self, c: Color) {
-        self.px.fill(c);
+        self.px.fill(ink(c));
     }
 
     /// Fill inclusive corners (x0,y0)-(x1,y1).

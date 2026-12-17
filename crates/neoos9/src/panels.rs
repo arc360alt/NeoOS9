@@ -520,8 +520,12 @@ impl Panel {
                 }
                 ui.c.fill(Rect::new(px + 272, py + 33, 54, 14), rgb_hex(HIGHLIGHTS[hsel].1));
                 ui.c.outline(Rect::new(px + 272, py + 33, 54, 14), BLACK);
+                let mut dark = s.bool_or("dark-mode", false);
+                if ui.checkbox(px, py + 66, "Dark mode (Graphite Night)", &mut dark) {
+                    change_settings(ui.cx, |s| s.set_bool("dark-mode", dark));
+                }
                 // A preview window.
-                let pr = Rect::new(px, py + 66, pane.w - 28, pane.h - 96);
+                let pr = Rect::new(px, py + 92, pane.w - 28, pane.h - 122);
                 let mut c = Canvas::new(pr.w, pr.h);
                 c.clear(gray(0xE));
                 let st = frame::FrameState { style: frame::Style::Document, w: pr.w - 20, h: pr.h - 14, active: true, collapsed: false, has_close: true, has_zoom: true, has_collapse: true, has_grow: true, pressed: frame::Part::None, title: "Preview" };

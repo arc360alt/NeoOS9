@@ -298,6 +298,7 @@ impl Settings {
                 }
             }
         }
+        crate::canvas::set_dark(s.bool_or("dark-mode", false));
         s
     }
 

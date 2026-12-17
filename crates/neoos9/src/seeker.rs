@@ -850,6 +850,12 @@ impl Seeker {
                     cx.alert(None, "info", "note", &format!("“{}” is in the Trash.", it.name), "To use it, drag it out of the Trash first, or choose Put Away from the File menu.", &["OK"]);
                 } else if xdg::is_program(p) && !xdg::is_executable(p) {
                     cx.alert(None, &format!("allowrun:{}", p.display()), "caution", &format!("“{}” is a program, but it isn't allowed to run.", it.name), "Allow it to run only if you trust where it came from. You can change this later in Get Info.", &["Allow and Open", "Cancel"]);
+                } else if crate::apps::archive::is_archive(p) && p.extension().and_then(|e| e.to_str()) != Some("iso") {
+                    // Archives open in Archive Utility, to look inside or expand.
+                    snd(Snd::Launch);
+                    let mut a = crate::catalog::argv("archive");
+                    a.push(p.to_string_lossy().to_string());
+                    let _ = xdg::spawn(&a, None);
                 } else {
                     snd(Snd::Launch);
                     xdg::open_file(p);
@@ -918,6 +924,7 @@ impl Seeker {
         self.infos.push(InfoWin { id, name: TextBuf::new(&it.name), item: it, size, locked, exec, pane: 0, mem: None });
     }
 
+    #[allow(dead_code)]
     fn open_find(&mut self, cx: &mut Cx) {
         let id = cx.open_window(WindowSpec::new("Find", 480, 360).min(360, 240));
         self.finds.push(FindWin {
@@ -1149,6 +1156,19 @@ impl Seeker {
                     }
                 }
             }
+            "s.quicklook" | "s.compress" | "s.expand" => {
+                let paths: Vec<String> = sel.iter().filter_map(|i| i.path().map(|p| p.to_string_lossy().to_string())).collect();
+                if !paths.is_empty() {
+                    let mut a = crate::catalog::argv(if id == "s.quicklook" { "quicklook" } else { "archive" });
+                    match id {
+                        "s.compress" => a.push("--compress".into()),
+                        "s.expand" => a.push("--expand".into()),
+                        _ => {}
+                    }
+                    a.extend(paths);
+                    let _ = xdg::spawn(&a, None);
+                }
+            }
             "s.open" => {
                 for it in sel {
                     self.open_item(cx, &it);
@@ -1237,7 +1257,10 @@ impl Seeker {
                 }
                 self.refresh_all();
             }
-            "s.find" => self.open_find(cx),
+            // Sherlock does the finding (by name or contents, anywhere).
+            "s.find" => {
+                let _ = xdg::spawn(&crate::catalog::argv("sherlock"), None);
+            }
             "s.empty_trash" => {
                 let n = fsops::trash_count();
                 cx.alert(None, "empty_trash", "caution", &format!("The Trash contains {n} item{}. Are you sure you want to permanently remove these items?", if n == 1 { "" } else { "s" }), "You cannot undo this action.", &["OK", "Cancel"]);
@@ -1385,7 +1408,8 @@ impl Seeker {
             let movable = sel.iter().any(|i| i.movable());
             let in_trash = sel.iter().any(|i| i.path().map(|p| p.starts_with(fsops::trash_files())).unwrap_or(false));
             let vol = sel.iter().any(|i| matches!(&i.target, Target::Volume(v) if v.removable));
-            let mut v = vec![MenuItem::new("s.open", "Open"), MenuItem::new("s.info", "Get Info"), MenuItem::sep()];
+            let files: Vec<&Item> = sel.iter().copied().filter(|i| i.path().is_some()).collect();
+            let mut v = vec![MenuItem::new("s.open", "Open"), MenuItem::new("s.info", "Get Info"), MenuItem::new("s.quicklook", "Quick Look").enabled(!files.is_empty()), MenuItem::sep()];
             if in_trash {
                 v.push(MenuItem::new("s.put_away", "Put Away"));
             } else {
@@ -1393,6 +1417,13 @@ impl Seeker {
             }
             v.push(MenuItem::new("s.duplicate", "Duplicate").enabled(movable && !in_trash));
             v.push(MenuItem::new("s.alias", "Make Alias").enabled(movable && !in_trash));
+            if !files.is_empty() && !in_trash {
+                let what = if files.len() == 1 { format!("Compress “{}”", files[0].name) } else { format!("Compress {} Items", files.len()) };
+                v.push(MenuItem::new("s.compress", &what));
+                if files.iter().all(|i| i.path().map(crate::apps::archive::is_archive).unwrap_or(false)) {
+                    v.push(MenuItem::new("s.expand", "Expand"));
+                }
+            }
             v.push(MenuItem::new("s.copy_paths", "Copy"));
             if movable {
                 v.push(MenuItem::new("", "Label").sub(label_items(sel.iter().find_map(|i| i.path().map(|_| i.label)))));
@@ -1859,6 +1890,8 @@ impl Folder {
                     }
                     Key::Left | Key::Right | Key::Up | Key::Down | Key::Tab => self.move_selection(k.key, k.mods.shift),
                     Key::Delete => acts.push(Act::Menu("s.trash".into())),
+                    // Space: Quick Look at the selection.
+                    Key::Char(' ') if !self.sel.is_empty() => acts.push(Act::Menu("s.quicklook".into())),
                     Key::Char(c) if !k.mods.alt => {
                         let now = Instant::now();
                         if now.duration_since(self.type_buf.1).as_millis() > 1000 {
