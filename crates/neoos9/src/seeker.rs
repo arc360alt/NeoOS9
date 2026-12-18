@@ -1809,13 +1809,15 @@ impl Folder {
             }
         }
         self.size = (w, h);
-        // Re-snap everything only when the size really changed; at login
-        // (same size) just bring back icons that are off screen.
-        let snap = snap_to_grid() && (ow, oh) != (w, h);
+        // Icons keep their place against the right edge (the grid is
+        // anchored there too, so they stay on it); only icons now off screen
+        // move, into the nearest free cells. Nothing else is re-snapped, so a
+        // passing size change (display settings applied at login) can't
+        // shuffle them.
         let off: Vec<String> = self
             .pos
             .iter()
-            .filter(|(k, p)| snap && k.as_str() != "::trash" || p.0 < 0 || p.1 < desk_top() || p.0 > w - CELL_W || p.1 > h - CELL_H)
+            .filter(|(_, p)| p.0 < 0 || p.1 < desk_top() || p.0 > w - CELL_W || p.1 > h - CELL_H)
             .map(|(k, _)| k.clone())
             .collect();
         self.snap(&off);
@@ -2797,7 +2799,11 @@ impl App for Seeker {
                     let id = d.id;
                     if d.size != (w, h) {
                         cx.resize(id, w, h);
+                        // The monitors changed too: not last moment's sizes.
+                        cx.x.forget_geometry();
+                        let (m, sc) = (cx.x.primary_monitor(), cx.scale);
                         if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+                            f.desk_area = Some(Rect::new(m.x / sc, m.y / sc, m.w / sc, m.h / sc));
                             f.fit_desktop(w, h);
                         }
                         self.save_state(cx);

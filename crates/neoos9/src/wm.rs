@@ -123,10 +123,22 @@ pub fn run() {
     };
     let root = x.root;
     let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE;
-    let res = x.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask)).ok().map(|c| c.check());
-    if let Some(Err(_)) = res {
-        eprintln!("neoos9-wm: another window manager is already running");
-        std::process::exit(1);
+    // After a restart in place the server may not have let go of the old
+    // window manager yet: give it a few seconds before giving up.
+    let mut tries = 0;
+    loop {
+        let res = x.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask)).ok().map(|c| c.check());
+        match res {
+            Some(Err(_)) if tries < 30 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(Err(_)) => {
+                eprintln!("neoos9-wm: another window manager is already running");
+                std::process::exit(1);
+            }
+            _ => break,
+        }
     }
     let settings = Settings::load();
     sound::configure(&settings);
@@ -294,6 +306,31 @@ impl Wm {
                 continue;
             }
             self.manage(w, true);
+        }
+        // The frames were drawn before the server had mapped them, and their
+        // first Expose can be gone by the time the loop runs (after a restart
+        // in place): draw them all again now that they're up.
+        let _ = self.x.conn.sync();
+        self.redraw_frames();
+        // Right after a restart in place the server can still be settling
+        // the old window manager's windows, and frames drawn now sometimes
+        // don't stay drawn: draw them again a few times over the next moments.
+        if !self.clients.is_empty() {
+            std::thread::spawn(|| {
+                let Ok(x) = neoui::X::connect() else { return };
+                for ms in [250, 750, 2000] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    x.wm_request(x.root, x.atoms._NEOOS9_WM_CMD, [97, 0, 0, 0, 0]);
+                    x.flush();
+                }
+            });
+        }
+    }
+
+    fn redraw_frames(&mut self) {
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            self.draw_frame(w);
         }
     }
 
@@ -809,7 +846,9 @@ impl Wm {
             _ => {
                 if c.fullscreen && self.focused == Some(c.win) {
                     5
-                } else if c.above {
+                } else if c.above || (c.style == Style::Alert && c.transient_for.is_none()) {
+                    // Alerts of no window (Restart, Shut Down…) float over
+                    // every window, as system alerts did.
                     3
                 } else if c.ty == Ty::Utility {
                     // Floating windows float only over their own application.
@@ -1621,6 +1660,7 @@ impl Wm {
                         self.close(w);
                     }
                 }
+                97 => self.redraw_frames(),
                 98 => self.restart_in_place(),
                 99 => std::process::exit(0),
                 _ => {}
@@ -1634,6 +1674,13 @@ impl Wm {
     /// one picks them all up again (it manages existing windows at start).
     fn restart_in_place(&mut self) {
         use std::os::unix::process::CommandExt;
+        // Find the new version before letting go of anything: where we were
+        // started from, or else on the PATH.
+        let exe = neoui::xdg::current_exe().ok().filter(|p| p.is_file()).or_else(|| neoui::xdg::which("neoos9"));
+        let Some(exe) = exe else {
+            eprintln!("neoos9 wm: cannot restart: the neoos9 program isn't there");
+            return;
+        };
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         for w in wins {
             let Some(c) = self.clients.get(&w) else { continue };
@@ -1649,9 +1696,21 @@ impl Wm {
         }
         let _ = self.x.conn.set_input_focus(InputFocus::POINTER_ROOT, self.x.root, x11rb::CURRENT_TIME);
         let _ = self.x.conn.sync();
-        let exe = neoui::xdg::current_exe().unwrap_or_else(|_| "neoos9".into());
-        let err = std::process::Command::new(exe).arg("wm").exec();
+        let err = std::process::Command::new(&exe).arg("wm").exec();
         eprintln!("neoos9 wm: cannot restart: {err}");
+        // Carry on as we are: take every window back, with fresh frames.
+        // First drop the events from handing them back (their unmaps would
+        // count against the new frames).
+        let _ = self.x.conn.sync();
+        self.x.pending.borrow_mut().clear();
+        while let Ok(Some(_)) = self.x.conn.poll_for_event() {}
+        self.clients.clear();
+        self.frames.clear();
+        self.stack.clear();
+        self.history.clear();
+        self.focused = None;
+        self.manage_existing();
+        self.update_client_list();
     }
 
     fn reload_settings(&mut self) {

@@ -136,10 +136,9 @@ case "$ACTION" in
         for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
         $SUDOCMD rm -f /usr/share/xsessions/neoos9.desktop /usr/share/xdg-desktop-portal/portals/neoos9.portal
         $SUDOCMD rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
-        if command -v plymouth-set-default-theme >/dev/null 2>&1 && [ "$(plymouth-set-default-theme 2>/dev/null)" = neoos9 ]; then
-            $SUDOCMD plymouth-set-default-theme -R -r || true
+        if [ -d /usr/share/plymouth/themes/neoos9 ] || [ -f /etc/initcpio/install/neoos9-plymouth ]; then
+            $SUDOCMD sh session/boot-screen.sh --remove || true
         fi
-        $SUDOCMD rm -rf /usr/share/plymouth/themes/neoos9
         rm -rf "$HOME/.local/share/neoos9/update"
         echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
         exit 0 ;;
@@ -416,6 +415,11 @@ setup_login_screen() {
 setup_boot_screen() {
     CFG=${XDG_CONFIG_HOME:-$HOME/.config}
     ASKED="$CFG/neoos9/boot-screen-offered"
+    # Set up by an older version that didn't add its own initramfs hook:
+    # set it up again.
+    if [ -f /usr/share/plymouth/themes/neoos9/neoos9.plymouth ] && command -v mkinitcpio >/dev/null 2>&1 && [ ! -f /etc/initcpio/install/neoos9-plymouth ]; then
+        [ "$BOOT_SCREEN" = default ] && BOOT_SCREEN=1
+    fi
     if [ -f /usr/share/plymouth/themes/neoos9/neoos9.plymouth ] && [ "$BOOT_SCREEN" != 1 ]; then
         # Installed already: refresh it only if this version draws it differently.
         T=$(mktemp -d) || return 0

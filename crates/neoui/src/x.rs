@@ -87,6 +87,12 @@ impl X {
 
     /// The main (primary) display's area in physical pixels: where the menu
     /// bar, the Control Strip and the desktop icons go.
+    /// Drop the cached screen and monitor sizes (after a resolution change).
+    pub fn forget_geometry(&self) {
+        self.primary.set(None);
+        self.root_size.set(None);
+    }
+
     pub fn primary_monitor(&self) -> platinum::Rect {
         use x11rb::protocol::randr::ConnectionExt as _;
         if let Some((t, r)) = self.primary.get() {

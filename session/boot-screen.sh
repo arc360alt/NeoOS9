@@ -4,13 +4,20 @@
 # until the login screen takes over, rebuilds the initramfs and checks the
 # result. Run as root:
 #     boot-screen.sh /path/to/neoos9 [the user's config folder, e.g. ~/.config]
+#     boot-screen.sh --remove      (undo it: back to the system's own theme)
 # install.sh runs it; Software Update runs a copy built into neoos9.
 # Everything it does is logged to /var/log/neoos9-boot-screen.log.
 set -u
 NEOOS9=${1:?usage: boot-screen.sh /path/to/neoos9 [config dir]}
 CFG=${2:-}
 THEME_DIR=/usr/share/plymouth/themes/neoos9
+CONF=/etc/plymouth/plymouthd.conf
+# Our own mkinitcpio hook: puts the theme, the script plugin and Plymouth's
+# settings in the initramfs whatever theme Plymouth's own hook picks.
+HOOK=neoos9-plymouth
+HOOK_INSTALL=/etc/initcpio/install/$HOOK
 LOG=/var/log/neoos9-boot-screen.log
+SDDM_DROPIN=/etc/systemd/system/sddm.service.d/neoos9-plymouth.conf
 # Kernel options: the splash itself, and quiet booting so no text shows
 # around it. Options with a value are only added if not set already.
 OPTS="quiet splash loglevel=3 rd.udev.log_level=3 systemd.show_status=auto vt.global_cursor_default=0"
@@ -31,8 +38,59 @@ has_opt() {
     echo " $1 " | tr '"'"'" '  ' | grep -Eq "[[:space:]]$key(=[^[:space:]]*)?[[:space:]]"
 }
 
+# The mkinitcpio config file that holds HOOKS (a drop-in wins).
+hooks_file() {
+    f=/etc/mkinitcpio.conf
+    for g in /etc/mkinitcpio.conf.d/*.conf; do
+        [ -f "$g" ] && grep -q '^HOOKS=' "$g" && f=$g
+    done
+    echo "$f"
+}
+
+# The initramfs images and unified kernel images mkinitcpio makes (not the
+# fallback ones), from its presets.
+initramfs_images() {
+    for p in /etc/mkinitcpio.d/*.preset; do
+        [ -f "$p" ] || continue
+        bash -c '. "$1" >/dev/null 2>&1
+            for v in "${PRESETS[@]}"; do
+                [ "$v" = fallback ] && continue
+                u=${v}_uki; i=${v}_image
+                [ -n "${!u:-}" ] && echo "${!u}"
+                [ -n "${!i:-}" ] && echo "${!i}"
+            done' _ "$p"
+    done | sort -u
+}
+
+rebuild_initramfs() {
+    echo "Rebuilding the initramfs (this takes a moment)…"
+    if command -v mkinitcpio >/dev/null 2>&1; then mkinitcpio -P || fail "mkinitcpio failed (see $LOG)."
+    elif command -v update-initramfs >/dev/null 2>&1; then update-initramfs -u -k all || fail "update-initramfs failed (see $LOG)."
+    elif command -v dracut >/dev/null 2>&1; then dracut -f --regenerate-all || fail "dracut failed (see $LOG)."
+    elif command -v plymouth-set-default-theme >/dev/null 2>&1; then plymouth-set-default-theme -R "$(plymouth-set-default-theme)" || fail "Could not rebuild the initramfs."
+    fi
+    # Limine and sdboot-manage write their boot entries from their own settings.
+    if command -v limine-update >/dev/null 2>&1; then limine-update || true; fi
+    if command -v sdboot-manage >/dev/null 2>&1 && [ -f /etc/sdboot-manage.conf ]; then sdboot-manage gen || true; fi
+}
+
+remove() {
+    echo "== Removing the NeoOS boot screen, $(date)"
+    [ -f "$CONF" ] && sed -i '/^[[:space:]]*Theme[[:space:]]*=[[:space:]]*neoos9[[:space:]]*$/d' "$CONF"
+    if command -v mkinitcpio >/dev/null 2>&1; then
+        HF=$(hooks_file)
+        sed -i -E "/^HOOKS=/ s/ $HOOK([ )])/\1/" "$HF"
+    fi
+    rm -f "$HOOK_INSTALL" "$SDDM_DROPIN"
+    systemctl daemon-reload 2>/dev/null || true
+    rm -rf "$THEME_DIR"
+    rebuild_initramfs
+    echo "The NeoOS boot screen is removed."
+}
+
 main() {
     echo "== NeoOS boot screen setup, $(date)"
+    echo "Plymouth: $(plymouth --version 2>/dev/null || echo not installed)"
 
     # 1. Plymouth itself.
     if ! command -v plymouth-set-default-theme >/dev/null 2>&1; then
@@ -55,27 +113,52 @@ main() {
         "$NEOOS9" plymouth-theme "$THEME_DIR" || fail "Could not draw the boot screen."
     fi
     [ -f "$THEME_DIR/neoos9.plymouth" ] || fail "The boot screen theme wasn't written to $THEME_DIR."
-    plymouth-set-default-theme neoos9 || fail "Plymouth wouldn't take the NeoOS theme."
-    [ "$(plymouth-set-default-theme)" = neoos9 ] || fail "Plymouth's theme is still $(plymouth-set-default-theme), not neoos9."
-    echo "Plymouth theme: $(plymouth-set-default-theme)"
+    # Plymouth's settings: Theme=neoos9 in [Daemon]. Written directly, as
+    # plymouth-set-default-theme doesn't work the same everywhere.
+    mkdir -p "$(dirname "$CONF")"
+    [ -f "$CONF" ] || : > "$CONF"
+    grep -q '^\[Daemon\]' "$CONF" || printf '[Daemon]\n' >> "$CONF"
+    sed -i '/^[[:space:]]*Theme[[:space:]]*=/d' "$CONF"
+    sed -i 's/^\[Daemon\].*$/&\nTheme=neoos9/' "$CONF"
+    grep -q '^Theme=neoos9$' "$CONF" || fail "Could not set the theme in $CONF."
+    echo "$CONF:"; sed 's/^/    /' "$CONF"
+    plymouth-set-default-theme neoos9 >/dev/null 2>&1 || true
+    echo "plymouth-set-default-theme says: '$(plymouth-set-default-theme 2>&1)'"
 
     # 3. Plymouth in the initramfs. Debian's initramfs-tools and dracut pick
     # it up by themselves; mkinitcpio (Arch) needs its hook, after
     # udev/systemd and so before any disk-unlock hook.
-    MKC=/etc/mkinitcpio.conf
     if command -v mkinitcpio >/dev/null 2>&1; then
-        HOOKS_FILE=$MKC
-        for f in /etc/mkinitcpio.conf.d/*.conf; do
-            [ -f "$f" ] && grep -q '^HOOKS=' "$f" && HOOKS_FILE=$f
-        done
+        HOOKS_FILE=$(hooks_file)
         if ! grep -Eq '^HOOKS=.*[( ]plymouth[ )]' "$HOOKS_FILE"; then
             if grep -Eq '^HOOKS=.*[( ]systemd[ )]' "$HOOKS_FILE"; then
                 sed -i -E '/^HOOKS=/ s/([( ])systemd([ )])/\1systemd plymouth\2/' "$HOOKS_FILE"
             elif grep -Eq '^HOOKS=.*[( ]udev[ )]' "$HOOKS_FILE"; then
                 sed -i -E '/^HOOKS=/ s/([( ])udev([ )])/\1udev plymouth\2/' "$HOOKS_FILE"
             else
-                echo "(Add plymouth to HOOKS in $HOOKS_FILE yourself.)"
+                fail "Couldn't add plymouth to HOOKS in $HOOKS_FILE: add it after udev or systemd yourself, then run this again."
             fi
+        fi
+        mkdir -p "$(dirname "$HOOK_INSTALL")"
+        cat > "$HOOK_INSTALL" <<'HOOK'
+#!/bin/bash
+# The NeoOS 9 boot screen (written by NeoOS's boot-screen.sh).
+
+build() {
+    add_full_dir /usr/share/plymouth/themes/neoos9
+    add_file /etc/plymouth/plymouthd.conf
+    local d
+    for d in /usr/lib/plymouth /usr/lib64/plymouth /usr/lib/x86_64-linux-gnu/plymouth; do
+        [[ -f "$d/script.so" ]] && add_binary "$d/script.so"
+    done
+}
+
+help() {
+    echo "Adds the NeoOS 9 Plymouth boot screen. Goes after the plymouth hook."
+}
+HOOK
+        if ! grep -Eq "^HOOKS=.*[( ]$HOOK[ )]" "$HOOKS_FILE"; then
+            sed -i -E "/^HOOKS=/ s/([( ])plymouth([ )])/\1plymouth $HOOK\2/" "$HOOKS_FILE"
         fi
         echo "mkinitcpio hooks ($HOOKS_FILE): $(grep '^HOOKS=' "$HOOKS_FILE")"
     fi
@@ -138,6 +221,24 @@ main() {
         done
         CMDLINE_SET=1
     fi
+    # Limine's entry tool (CachyOS and others write limine.conf from this)
+    if [ -f /etc/default/limine ] && grep -q '^[[:space:]]*KERNEL_CMDLINE' /etc/default/limine; then
+        ALL=$(grep '^[[:space:]]*KERNEL_CMDLINE' /etc/default/limine | cut -d= -f2- | tr '\n' ' ')
+        ADD=""
+        for w in $OPTS; do has_opt "$ALL $ADD" "$w" || ADD="$ADD $w"; done
+        [ -n "$ADD" ] && printf 'KERNEL_CMDLINE[default]+="%s"\n' "$ADD" >> /etc/default/limine
+        echo "/etc/default/limine: $(grep '^[[:space:]]*KERNEL_CMDLINE' /etc/default/limine | tr '\n' ' ')"
+        CMDLINE_SET=1
+    fi
+    # sdboot-manage (EndeavourOS, CachyOS with systemd-boot)
+    if [ -f /etc/sdboot-manage.conf ] && grep -q '^LINUX_OPTIONS=' /etc/sdboot-manage.conf; then
+        for w in $OPTS; do
+            has_opt "$(grep '^LINUX_OPTIONS=' /etc/sdboot-manage.conf | cut -d= -f2-)" "$w" ||
+                sed -i -E "s/^(LINUX_OPTIONS=[\"'])(.*)([\"'])\$/\\1\\2 $w\\3/; s/^(LINUX_OPTIONS=[\"']) /\\1/" /etc/sdboot-manage.conf
+        done
+        echo "sdboot-manage: $(grep '^LINUX_OPTIONS=' /etc/sdboot-manage.conf)"
+        CMDLINE_SET=1
+    fi
     if [ "$CMDLINE_SET" = 0 ]; then
         echo "(Couldn't find your boot loader's settings: add \"$OPTS\" to the kernel options yourself.)"
     fi
@@ -145,8 +246,8 @@ main() {
     # 5. Keep the boot screen up until the login screen is ready, instead of
     # dropping to the text console in between.
     if [ -d /run/systemd/system ] && { [ -f /usr/lib/systemd/system/sddm.service ] || [ -f /lib/systemd/system/sddm.service ]; }; then
-        mkdir -p /etc/systemd/system/sddm.service.d
-        cat > /etc/systemd/system/sddm.service.d/neoos9-plymouth.conf <<'UNIT'
+        mkdir -p "$(dirname "$SDDM_DROPIN")"
+        cat > "$SDDM_DROPIN" <<'UNIT'
 # The NeoOS boot screen stays up until SDDM takes over the display.
 [Unit]
 Conflicts=plymouth-quit.service
@@ -162,29 +263,38 @@ UNIT
     fi
 
     # 6. Rebuild the initramfs so the theme is in it, and check it is.
-    echo "Rebuilding the initramfs (this takes a moment)…"
-    if command -v mkinitcpio >/dev/null 2>&1; then mkinitcpio -P || fail "mkinitcpio failed (see $LOG)."
-    elif command -v update-initramfs >/dev/null 2>&1; then update-initramfs -u -k all || fail "update-initramfs failed (see $LOG)."
-    elif command -v dracut >/dev/null 2>&1; then dracut -f --regenerate-all || fail "dracut failed (see $LOG)."
-    else plymouth-set-default-theme -R neoos9 || fail "Could not rebuild the initramfs."
-    fi
+    rebuild_initramfs
     if command -v lsinitcpio >/dev/null 2>&1; then
-        for img in /boot/initramfs-*.img; do
-            [ -f "$img" ] || continue
-            case "$img" in *fallback*) continue ;; esac
-            if lsinitcpio "$img" 2>/dev/null | grep -q 'plymouth/themes/neoos9/neoos9.script'; then
+        IMAGES=$(initramfs_images)
+        [ -n "$IMAGES" ] || IMAGES=$(ls /boot/initramfs-*.img 2>/dev/null | grep -v fallback)
+        echo "$IMAGES" | while IFS= read -r img; do
+            [ -n "$img" ] || continue
+            if [ ! -f "$img" ]; then
+                echo "($img isn't there.)"
+                continue
+            fi
+            LIST=$(lsinitcpio "$img" 2>/dev/null)
+            if [ -z "$LIST" ]; then
+                echo "(Couldn't look inside $img.)"
+            elif echo "$LIST" | grep -q 'plymouth/themes/neoos9/neoos9.script'; then
                 echo "$img has the NeoOS boot screen."
             else
                 fail "The NeoOS boot screen isn't in $img (see $LOG)."
             fi
-        done
+        done || exit 1
     elif command -v lsinitrd >/dev/null 2>&1; then
         lsinitrd 2>/dev/null | grep -q 'plymouth/themes/neoos9' || echo "(Couldn't find the NeoOS theme in the current initramfs.)"
     fi
+    echo "Kernel options now: $(cat /proc/cmdline)"
+    echo "(The options take effect at the next start.)"
     echo "The NeoOS boot screen will appear the next time you restart."
 }
 
-main > "$LOG" 2>&1
+if [ "$NEOOS9" = --remove ]; then
+    remove > "$LOG" 2>&1
+else
+    main > "$LOG" 2>&1
+fi
 STATUS=$?
 cat "$LOG"
 if [ "$STATUS" != 0 ]; then

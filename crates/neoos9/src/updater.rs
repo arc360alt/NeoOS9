@@ -278,6 +278,15 @@ fn boot_offered() -> PathBuf {
 /// starts, since the update that brought this was made by an older version.
 fn update_boot_screen(exe: &Path, refresh: bool) {
     let installed = Path::new(BOOT_THEME_DIR).join("neoos9.plymouth").exists();
+    // Set up by an older version, without its own initramfs hook (so the
+    // theme may never have reached the initramfs): set it up again.
+    let incomplete = installed && neoui::xdg::which("mkinitcpio").is_some() && !Path::new("/etc/initcpio/install/neoos9-plymouth").exists();
+    let asked = platinum::theme::config_dir().join("boot-screen-hook-offered");
+    if incomplete && !asked.exists() {
+        let _ = std::fs::write(&asked, "");
+        let _ = neoui::xdg::spawn(&[exe.to_string_lossy().to_string(), "boot-screen-setup".into()], None);
+        return;
+    }
     if installed && !refresh {
         return;
     }
