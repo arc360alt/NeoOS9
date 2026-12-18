@@ -176,7 +176,7 @@ fn build(commit: &str) -> Result<String, String> {
     }
     let _ = std::fs::write(dir.join("commit"), commit);
     update_login_theme();
-    update_boot_screen();
+    update_boot_screen(&update_dir().join("neoos9"), true);
     Ok(msg)
 }
 
@@ -272,16 +272,19 @@ fn boot_offered() -> PathBuf {
     platinum::theme::config_dir().join("boot-screen-offered")
 }
 
-/// After an update: offer the boot screen once (it needs the password, to
-/// install Plymouth and rebuild the initramfs), or refresh it if this
-/// version draws it differently.
-fn update_boot_screen() {
-    let exe = update_dir().join("neoos9");
+/// Offer the boot screen once (it needs the password, to install Plymouth
+/// and rebuild the initramfs), or — after an update (`refresh`) — bring it
+/// up to date if `exe` draws it differently. Also checked when the desktop
+/// starts, since the update that brought this was made by an older version.
+fn update_boot_screen(exe: &Path, refresh: bool) {
     let installed = Path::new(BOOT_THEME_DIR).join("neoos9.plymouth").exists();
+    if installed && !refresh {
+        return;
+    }
     let mode = if installed {
         let new = data().join("boot-theme");
         let _ = std::fs::remove_dir_all(&new);
-        let written = Command::new(&exe).arg("plymouth-theme").arg(&new).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        let written = Command::new(exe).arg("plymouth-theme").arg(&new).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
         if !written || !theme_differs(&new, Path::new(BOOT_THEME_DIR)) {
             return;
         }
@@ -537,21 +540,23 @@ fn notify_ready(msg: &str) -> Option<std::thread::JoinHandle<()>> {
     }))
 }
 
-/// "Log Out Now": ask the NeoOS window manager to end the session; if the
-/// desktop is still there a few seconds later (another window manager, or
-/// the request got lost), end the login session through logind instead.
+/// "Log Out Now". NeoOS's own notification server logs out by itself when
+/// the button is clicked, so then there's nothing to do here: logging out a
+/// second time (worse, ending the login session through logind while the
+/// session is already closing) can leave the display manager stuck on a
+/// frozen screen. Only under another desktop's notification server do we
+/// ask the window manager ourselves, and only if no NeoOS window manager is
+/// running at all is logind asked to end the session.
 fn log_out_now() {
-    let wm_running = || crate::session::running_parts().iter().any(|p| p.1 == "wm");
-    if wm_running() {
+    let parts = crate::session::running_parts();
+    if parts.iter().any(|p| p.1 == "notifyd") {
+        return;
+    }
+    if parts.iter().any(|p| p.1 == "wm") {
         if let Ok(x) = neoui::X::connect() {
             crate::catalog::log_out(&x);
         }
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
-            if !wm_running() {
-                return;
-            }
-        }
+        return;
     }
     let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "self".into());
     let _ = Command::new("loginctl").args(["terminate-session", &id]).stdin(Stdio::null()).status();
@@ -579,7 +584,11 @@ pub fn update_now(args: Vec<String>) {
 /// `neoos9 updater`: the session's background checker.
 pub fn run_daemon() {
     // Let the desktop settle first.
-    std::thread::sleep(Duration::from_secs(90));
+    std::thread::sleep(Duration::from_secs(20));
+    if let Ok(exe) = neoui::xdg::current_exe() {
+        update_boot_screen(&exe, false);
+    }
+    std::thread::sleep(Duration::from_secs(70));
     loop {
         let s = platinum::Settings::load();
         if s.bool_or("auto-update", true) {
