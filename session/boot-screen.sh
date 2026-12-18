@@ -307,24 +307,24 @@ RUN
         echo "(Couldn't find your boot loader's settings: add \"$OPTS\" to the kernel options yourself.)"
     fi
 
-    # 5. Keep the boot screen up until the login screen is ready, instead of
-    # dropping to the text console in between.
-    if [ -d /run/systemd/system ] && { [ -f /usr/lib/systemd/system/sddm.service ] || [ -f /lib/systemd/system/sddm.service ]; }; then
-        mkdir -p "$(dirname "$SDDM_DROPIN")"
-        cat > "$SDDM_DROPIN" <<'UNIT'
-# The NeoOS boot screen stays up until SDDM takes over the display.
-[Unit]
-Conflicts=plymouth-quit.service
-After=plymouth-quit.service rc-local.service plymouth-start.service systemd-user-sessions.service
-OnFailure=plymouth-quit.service
-
-[Service]
-ExecStartPre=-/usr/bin/plymouth deactivate
-ExecStartPost=-/usr/bin/sleep 3
-ExecStartPost=-/usr/bin/plymouth quit --retain-splash
-UNIT
+    # 5. Let Plymouth quit before the login screen starts, the system's normal
+    # order. (An older version kept it up into SDDM's start, which left some
+    # computers on a black screen instead of the login screen: undo that.)
+    if [ -f "$SDDM_DROPIN" ]; then
+        rm -f "$SDDM_DROPIN"
+        rmdir "$(dirname "$SDDM_DROPIN")" 2>/dev/null || true
         systemctl daemon-reload 2>/dev/null || true
+        echo "Removed $SDDM_DROPIN."
     fi
+    # Unified kernel images with a splash picture (Arch's default preset
+    # shows the Arch logo) show it before the boot screen: drop it.
+    for p in /etc/mkinitcpio.d/*.preset; do
+        [ -f "$p" ] || continue
+        if grep -Eq '^[^#]*--splash' "$p"; then
+            sed -i -E '/^[[:space:]]*#/! s#[[:space:]]*--splash[[:space:]=]+[^[:space:]"'"'"']+##' "$p"
+            echo "Took the splash picture out of $p: $(grep -E '_options=' "$p" | grep -v '^#' | tr '\n' ' ')"
+        fi
+    done
 
     # 6. Rebuild the initramfs so the theme is in it, and check it is.
     rebuild_initramfs
