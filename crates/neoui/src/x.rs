@@ -153,6 +153,13 @@ impl X {
         if !self.pending.borrow().is_empty() {
             return;
         }
+        // x11rb may already have read events off the socket (while waiting
+        // for a reply during drawing): poll() wouldn't see them, and the app
+        // would sleep on a wake that has arrived until the next click.
+        if let Ok(Some(e)) = self.conn.poll_for_event() {
+            self.pending.borrow_mut().push_back(e);
+            return;
+        }
         use std::os::fd::AsRawFd;
         let fd = self.conn.stream().as_raw_fd();
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };

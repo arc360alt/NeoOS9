@@ -81,7 +81,7 @@ remove() {
         HF=$(hooks_file)
         sed -i -E "/^HOOKS=/ s/ $HOOK([ )])/\1/" "$HF"
     fi
-    rm -f "$HOOK_INSTALL" "$SDDM_DROPIN"
+    rm -f "$HOOK_INSTALL" "/etc/initcpio/hooks/$HOOK" "$SDDM_DROPIN"
     systemctl daemon-reload 2>/dev/null || true
     rm -rf "$THEME_DIR"
     rebuild_initramfs
@@ -142,23 +142,87 @@ main() {
         mkdir -p "$(dirname "$HOOK_INSTALL")"
         cat > "$HOOK_INSTALL" <<'HOOK'
 #!/bin/bash
-# The NeoOS 9 boot screen (written by NeoOS's boot-screen.sh).
+# The NeoOS 9 boot screen (written by NeoOS's boot-screen.sh). Adds the NeoOS
+# theme; and when Plymouth's own hook is missing or broken, Plymouth itself.
+
+plymouth_hook_works() {
+    local f
+    for f in /etc/initcpio/install/plymouth /usr/lib/initcpio/install/plymouth; do
+        [[ -f "$f" ]] && (unset -f build; . "$f" >/dev/null 2>&1; declare -F build >/dev/null) && return 0
+    done
+    return 1
+}
 
 build() {
+    local d lib=
+    for d in /usr/lib/plymouth /usr/lib64/plymouth /usr/lib/x86_64-linux-gnu/plymouth; do
+        [[ -f "$d/script.so" ]] && { lib=$d; break; }
+    done
     add_full_dir /usr/share/plymouth/themes/neoos9
     add_file /etc/plymouth/plymouthd.conf
-    local d
-    for d in /usr/lib/plymouth /usr/lib64/plymouth /usr/lib/x86_64-linux-gnu/plymouth; do
-        [[ -f "$d/script.so" ]] && add_binary "$d/script.so"
+    [[ -n "$lib" ]] && add_binary "$lib/script.so"
+    [[ " ${HOOKS[*]} " == *" plymouth "* ]] && plymouth_hook_works && return 0
+
+    # Plymouth's own hook can't do it: everything plymouthd needs at boot.
+    add_dir /dev/pts
+    add_dir /run/plymouth
+    add_binary plymouthd
+    add_binary plymouth
+    add_file /usr/share/plymouth/plymouthd.defaults
+    add_file /etc/os-release
+    for d in text details; do
+        add_file "/usr/share/plymouth/themes/$d/$d.plymouth"
+        [[ -n "$lib" ]] && add_binary "$lib/$d.so"
     done
+    if [[ -n "$lib" ]]; then
+        add_binary "$lib/renderers/drm.so"
+        add_binary "$lib/renderers/frame-buffer.so"
+    fi
+    for d in 70-uaccess.rules 71-seat.rules; do
+        [[ -f "/usr/lib/udev/rules.d/$d" ]] && add_file "/usr/lib/udev/rules.d/$d"
+    done
+    if [[ " ${HOOKS[*]} " == *" systemd "* ]]; then
+        local u
+        for u in plymouth-start.service plymouth-quit.service plymouth-quit-wait.service \
+                 plymouth-switch-root.service systemd-ask-password-plymouth.path \
+                 systemd-ask-password-plymouth.service; do
+            add_systemd_unit "$u" 2>/dev/null
+        done
+    else
+        add_runscript
+    fi
 }
 
 help() {
-    echo "Adds the NeoOS 9 Plymouth boot screen. Goes after the plymouth hook."
+    echo "Adds the NeoOS 9 Plymouth boot screen (and Plymouth, if its own hook is broken)."
 }
 HOOK
+        mkdir -p /etc/initcpio/hooks
+        cat > "/etc/initcpio/hooks/$HOOK" <<'RUN'
+#!/usr/bin/ash
+# Starts Plymouth early in boot (used only when Plymouth's own hook is broken).
+
+run_earlyhook() {
+    mkdir -p /run/plymouth
+    udevadm trigger --action=add --attr-match=class=0x030000 >/dev/null 2>&1
+    udevadm trigger --action=add --subsystem-match=graphics --subsystem-match=drm --subsystem-match=tty >/dev/null 2>&1
+    udevadm settle --timeout=30 >/dev/null 2>&1
+    plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session
+    plymouth show-splash
+}
+
+run_latehook() {
+    plymouth --newroot=/new_root
+}
+RUN
         if ! grep -Eq "^HOOKS=.*[( ]$HOOK[ )]" "$HOOKS_FILE"; then
             sed -i -E "/^HOOKS=/ s/([( ])plymouth([ )])/\1plymouth $HOOK\2/" "$HOOKS_FILE"
+        fi
+        # Plymouth's own hook broken (no build function: mkinitcpio then
+        # fails)? Ours does its job: take Plymouth's out.
+        if ! bash -c 'for f in /etc/initcpio/install/plymouth /usr/lib/initcpio/install/plymouth; do [ -f "$f" ] && (. "$f" >/dev/null 2>&1; declare -F build >/dev/null) && exit 0; done; exit 1'; then
+            echo "Plymouth's own mkinitcpio hook is missing or broken; NeoOS's hook takes its place."
+            sed -i -E '/^HOOKS=/ s/([( ])plymouth ([^)]*)/\1\2/; /^HOOKS=/ s/ plymouth\)/)/' "$HOOKS_FILE"
         fi
         echo "mkinitcpio hooks ($HOOKS_FILE): $(grep '^HOOKS=' "$HOOKS_FILE")"
     fi
