@@ -176,6 +176,7 @@ fn build(commit: &str) -> Result<String, String> {
     }
     let _ = std::fs::write(dir.join("commit"), commit);
     update_login_theme();
+    update_boot_screen();
     Ok(msg)
 }
 
@@ -262,29 +263,110 @@ pub(crate) fn sudo(password: Option<&str>, args: &[&str], input: Option<&str>) -
     }
 }
 
-/// `neoos9 login-theme-update`: ask for the password to update the login
-/// screen after an update.
-pub fn run_theme_dialog(intel: bool) {
+/// The NeoOS boot screen's setup script (session/boot-screen.sh), run as root.
+const BOOT_SCRIPT: &str = include_str!("../../../session/boot-screen.sh");
+/// Where the boot screen's Plymouth theme is installed.
+pub const BOOT_THEME_DIR: &str = "/usr/share/plymouth/themes/neoos9";
+
+fn boot_offered() -> PathBuf {
+    platinum::theme::config_dir().join("boot-screen-offered")
+}
+
+/// After an update: offer the boot screen once (it needs the password, to
+/// install Plymouth and rebuild the initramfs), or refresh it if this
+/// version draws it differently.
+fn update_boot_screen() {
+    let exe = update_dir().join("neoos9");
+    let installed = Path::new(BOOT_THEME_DIR).join("neoos9.plymouth").exists();
+    let mode = if installed {
+        let new = data().join("boot-theme");
+        let _ = std::fs::remove_dir_all(&new);
+        let written = Command::new(&exe).arg("plymouth-theme").arg(&new).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        if !written || !theme_differs(&new, Path::new(BOOT_THEME_DIR)) {
+            return;
+        }
+        "boot-screen-update"
+    } else {
+        if boot_offered().exists() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(platinum::theme::config_dir());
+        let _ = std::fs::write(boot_offered(), "");
+        "boot-screen-setup"
+    };
+    let _ = neoui::xdg::spawn(&[exe.to_string_lossy().to_string(), mode.into()], None);
+}
+
+/// Run the boot screen script as root with `password`.
+fn setup_boot_screen(password: &str) -> Result<(), String> {
+    let exe = neoui::xdg::current_exe().map_err(|e| e.to_string())?;
+    let script = std::env::temp_dir().join(format!("neoos9-boot-screen-{}.sh", std::process::id()));
+    std::fs::write(&script, BOOT_SCRIPT).map_err(|e| e.to_string())?;
+    let cfg = platinum::theme::config_dir().parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let r = sudo(Some(password), &["sh", &script.to_string_lossy(), &exe.to_string_lossy(), &cfg], None);
+    let _ = std::fs::remove_file(&script);
+    r
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RootDialog {
+    LoginTheme,
+    IntelTearFree,
+    BootSetup,
+    BootUpdate,
+}
+
+/// A small password dialog for the jobs that need root: updating the login
+/// screen (`neoos9 login-theme-update`), Intel tear-free drawing, and setting
+/// up or refreshing the boot screen (`boot-screen-setup` / `-update`).
+pub fn run_theme_dialog(mode: RootDialog) {
     use neoui::{App, Cx, Key, Menu, TextBuf, Ui, WinId, WinKind, WindowSpec};
     use platinum::{font, icons, BLACK};
+    use std::sync::{Arc, Mutex};
     struct Dlg {
-        intel: bool,
+        mode: RootDialog,
         pass: TextBuf,
         msg: String,
         focused: bool,
+        /// A long job running: None while running, then its result.
+        job: Option<Arc<Mutex<Option<Result<(), String>>>>>,
+        phase: i32,
     }
     impl App for Dlg {
         fn ui(&mut self, ui: &mut Ui) {
             let w = ui.w;
             ui.image(&icons::logo(32), 16, 14);
-            let (title, l1, l2) = if self.intel {
-                ("Turn on tear-free drawing?", "Enter your password to set the Intel driver to draw", "without tearing. It takes effect after a restart.")
-            } else {
-                ("Update the login screen?", "Enter your password to bring the login screen up to", "date with this version of NeoOS and your settings.")
+            let (title, l1, l2, go) = match self.mode {
+                RootDialog::IntelTearFree => ("Turn on tear-free drawing?", "Enter your password to set the Intel driver to draw", "without tearing. It takes effect after a restart.", "Update"),
+                RootDialog::LoginTheme => ("Update the login screen?", "Enter your password to bring the login screen up to", "date with this version of NeoOS and your settings.", "Update"),
+                RootDialog::BootSetup => ("Use the NeoOS boot screen?", "NeoOS can show its welcome box as the computer starts.", "This installs Plymouth and adds \"splash\" to the boot options.", "Set Up"),
+                RootDialog::BootUpdate => ("Update the boot screen?", "Enter your password to bring the boot screen up to", "date with this version of NeoOS and your settings.", "Update"),
             };
             font::system().draw(ui.c, 62, 26, title, BLACK);
             ui.small(62, 44, l1);
             ui.small(62, 57, l2);
+            if let Some(job) = &self.job {
+                let done = job.lock().unwrap().take();
+                match done {
+                    None => {
+                        ui.small(62, 92, "Setting up the boot screen (this can take a minute)...");
+                        let ac = ui.cx.settings.accent();
+                        platinum::widgets::progress_indeterminate(ui.c, 62, 104, w - 78, self.phase, &ac);
+                        self.phase += 1;
+                        ui.cx.redraw_in(ui.win, 60);
+                        return;
+                    }
+                    Some(Ok(())) => {
+                        ui.cx.quit();
+                        return;
+                    }
+                    Some(Err(e)) => {
+                        self.job = None;
+                        self.msg = e;
+                        self.pass.set("");
+                    }
+                }
+            }
             ui.label(62, 92, "Password:");
             let r = platinum::Rect::new(136, 76, w - 152, 22);
             if !self.focused {
@@ -297,15 +379,30 @@ pub fn run_theme_dialog(intel: bool) {
                 ui.cx.quit();
                 return;
             }
-            if ui.button_ex(platinum::Rect::new(w - 102, ui.h - 30, 86, 20), "Update", true, true) || enter {
+            if ui.button_ex(platinum::Rect::new(w - 102, ui.h - 30, 86, 20), go, true, true) || enter {
                 // Written now, so it has the latest settings (interface size).
-                let r = if self.intel {
-                    write_intel_conf(Some(&self.pass.text))
-                } else {
-                    let new = new_theme();
-                    let _ = std::fs::remove_dir_all(&new);
-                    let _ = crate::login::write_theme(&new);
-                    copy_login_theme(Some(&self.pass.text))
+                let r = match self.mode {
+                    RootDialog::IntelTearFree => write_intel_conf(Some(&self.pass.text)),
+                    RootDialog::LoginTheme => {
+                        let new = new_theme();
+                        let _ = std::fs::remove_dir_all(&new);
+                        let _ = crate::login::write_theme(&new);
+                        copy_login_theme(Some(&self.pass.text))
+                    }
+                    RootDialog::BootSetup | RootDialog::BootUpdate => {
+                        // Installing packages and rebuilding the initramfs
+                        // takes a while: in the background.
+                        let job = Arc::new(Mutex::new(None));
+                        let (j, pass) = (job.clone(), self.pass.text.clone());
+                        std::thread::spawn(move || {
+                            let r = setup_boot_screen(&pass);
+                            *j.lock().unwrap() = Some(r);
+                        });
+                        self.job = Some(job);
+                        self.msg.clear();
+                        ui.cx.redraw_in(ui.win, 60);
+                        return;
+                    }
                 };
                 match r {
                     Ok(()) => ui.cx.quit(),
@@ -323,11 +420,11 @@ pub fn run_theme_dialog(intel: bool) {
             crate::apps::common_menu(cx, win, id, "Software Update", "Keeps NeoOS up to date.");
         }
     }
-    neoui::run("Software Update", "NeoOS9-Update", Some(icons::logo(32)), |cx| {
+    neoui::run("Software Update", "NeoOS9-Update", Some(icons::logo(32)), move |cx| {
         let (sw, sh) = cx.x.screen_size();
         let (sw, sh) = (sw / cx.scale, sh / cx.scale);
         cx.open_window(WindowSpec::new("Software Update", 420, 170).kind(WinKind::Dialog).fixed().at((sw - 420) / 2, (sh - 170) / 3));
-        Dlg { intel, pass: TextBuf::new(""), msg: String::new(), focused: false }
+        Dlg { mode, pass: TextBuf::new(""), msg: String::new(), focused: false, job: None, phase: 0 }
     });
 }
 

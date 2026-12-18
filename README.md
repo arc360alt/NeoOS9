@@ -19,7 +19,7 @@ and borrows its fonts, icons, patterns, sounds and GTK theme (all GPL-3.0).
 | **Finding things** | Quick Find (Super+Space) for apps, control panels, files and sums; Quick Look (Space in Seeker) to preview pictures, movies, PDFs, text and folders |
 | **Dark mode** | Graphite Night, a dark Platinum (Appearance ▸ Appearance) |
 | **Fonts** | Platinum bitmap system fonts; Appearance ▸ Fonts sets which sizes of outline fonts are smoothed (or none, for crisp 1999 text) |
-| **Boot screen** | A Plymouth theme with the Platinum "Welcome to NeoOS" box and its progress bar, leading straight into the startup screen (installed when Plymouth is set up; `neoos9 plymouth-theme DIR` writes it) |
+| **Boot screen** | A Plymouth theme with the Platinum "Welcome to NeoOS" box and its progress bar, leading straight into the startup screen. The installer (and the first update that has it) offers to set it up: it installs Plymouth, adds its initramfs hook and the `splash` kernel option (GRUB, systemd-boot, Limine, rEFInd, kernel-install), and rebuilds the initramfs (`session/boot-screen.sh`; `./install.sh --boot-screen` / `--no-boot-screen`) |
 | **Control Panels** | Appearance (accent and highlight colours, fonts, desktop patterns and pictures, sounds, window options, interface size), Control Strip, Date & Time, General Controls, Keyboard, Mouse, Monitors, Sound, Energy Saver, Startup Items, Network, NeoOS Menu Options, Default Apps |
 | **GTK theme** | Makes GTK 3/4 apps match (themes/NeoOS9) |
 

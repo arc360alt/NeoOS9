@@ -59,6 +59,7 @@ struct Installer {
     page: Page,
     who: usize,
     login_screen: bool,
+    boot_screen: bool,
     sounds: bool,
     deps: bool,
     pass: TextBuf,
@@ -200,7 +201,9 @@ fn install(run: Arc<Mutex<Run>>, waker: neoui::Waker, password: Option<String>, 
             } else if l.starts_with("Getting the Mac OS 9 Platinum sound track") {
                 set("Downloading the Platinum sounds...", 0.89, 0.92);
             } else if l.starts_with("Installing SDDM") || l.starts_with("Installing the NeoOS login screen") {
-                set("Setting up the login screen...", 0.93, 0.98);
+                set("Setting up the login screen...", 0.93, 0.95);
+            } else if l.starts_with("Installing the NeoOS boot screen") || l.starts_with("Installing Plymouth") {
+                set("Setting up the boot screen...", 0.95, 0.99);
             } else {
                 // Creep towards the end of the current step.
                 let (_, to) = phase;
@@ -263,6 +266,7 @@ fn main() {
             page,
             who: 0,
             login_screen: true,
+            boot_screen: true,
             sounds: true,
             deps: true,
             pass: TextBuf::new(""),
@@ -344,6 +348,7 @@ impl Installer {
         if !self.login_screen {
             args.push("--no-login-screen".into());
         }
+        args.push(if self.boot_screen { "--boot-screen" } else { "--no-boot-screen" }.into());
         if !self.sounds {
             args.push("--no-sounds".into());
         }
@@ -526,10 +531,11 @@ impl Installer {
                 ui.group(Rect::new(x, y, cw, 70), "Install For");
                 ui.radio_group(x + 14, y + 22, 22, &["All users of this computer (recommended)", "Just me (in my home folder)"], &mut self.who);
                 let y = y + 82;
-                ui.group(Rect::new(x, y, cw, 92), "Also");
+                ui.group(Rect::new(x, y, cw, 114), "Also");
                 ui.checkbox(x + 14, y + 22, "Install the software NeoOS needs (recommended)", &mut self.deps);
                 ui.checkbox(x + 14, y + 44, "Use the NeoOS login screen", &mut self.login_screen);
-                ui.checkbox(x + 14, y + 66, "Download the Mac OS 9 Platinum sound track", &mut self.sounds);
+                ui.checkbox(x + 14, y + 66, "Use the NeoOS boot screen (installs Plymouth)", &mut self.boot_screen);
+                ui.checkbox(x + 14, y + 88, "Download the Mac OS 9 Platinum sound track", &mut self.sounds);
                 if ui.button_ex(Rect::new(W - x - 90, by, 90, 20), "Install", true, true) || ui.key(Key::Enter) {
                     let cx = &mut *ui.cx;
                     self.ask_password(cx);

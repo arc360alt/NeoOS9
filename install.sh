@@ -54,7 +54,8 @@ Builds NeoOS 9 from this folder and installs it (into /usr/local unless
       --no-deps        don't install distribution packages
       --deps-only      only install the distribution packages, then stop
       --no-login-screen  don't install or switch to the NeoOS login screen
-      --no-boot-screen   don't install the NeoOS Plymouth boot screen
+      --boot-screen      set up the NeoOS boot screen (Plymouth) without asking
+      --no-boot-screen   don't set up the NeoOS boot screen
       --no-sounds      don't download the Platinum sound track
       --prefix DIR     install into DIR (default /usr/local)
       --user           install for this user only (into ~/.local, no sudo
@@ -72,7 +73,7 @@ DEPS=default
 DEPS_ONLY=0
 RESTART=auto
 LOGIN_SCREEN=1
-BOOT_SCREEN=1
+BOOT_SCREEN=default
 SOUNDS=1
 ACTION=install
 [ "$NEOOS9_NO_DEPS" = 1 ] && DEPS=0
@@ -87,6 +88,7 @@ while [ $# -gt 0 ]; do
         --deps-only) DEPS=1; DEPS_ONLY=1 ;;
         --no-login-screen) LOGIN_SCREEN=0 ;;
         --no-boot-screen) BOOT_SCREEN=0 ;;
+        --boot-screen) BOOT_SCREEN=1 ;;
         --no-sounds) SOUNDS=0 ;;
         --prefix) shift; [ -n "$1" ] || { echo "--prefix needs a folder" >&2; exit 2; }; PREFIX=$1 ;;
         --prefix=*) PREFIX=${1#--prefix=} ;;
@@ -407,29 +409,37 @@ setup_login_screen() {
 }
 [ "$LOGIN_SCREEN" = 1 ] && setup_login_screen
 
-# The NeoOS boot screen, a Plymouth theme. Plymouth itself needs the distro's
-# boot setup (the "splash" kernel option, and on Arch its mkinitcpio hook), so
-# it's only themed here when it's already in use.
+# The NeoOS boot screen: Plymouth with the NeoOS theme. session/boot-screen.sh
+# installs Plymouth if needed and turns it on (initramfs hook, the "splash"
+# kernel option). It's offered once — on install, or on the first update
+# that has it — and the theme is refreshed on later updates when it changes.
 setup_boot_screen() {
-    if ! command -v plymouth-set-default-theme >/dev/null 2>&1; then
-        [ "$UPDATE" = 1 ] || echo "(For the NeoOS boot screen, set up Plymouth, then run ./install.sh again.)"
-        return 0
-    fi
-    CUR=$(plymouth-set-default-theme 2>/dev/null)
-    if [ "$CUR" != neoos9 ]; then
-        [ "$UPDATE" = 1 ] && return 0
-        ANSWER=y
-        if [ -t 0 ]; then
-            printf "Use the NeoOS boot screen (Plymouth; rebuilds the initramfs)? [Y/n] "
+    CFG=${XDG_CONFIG_HOME:-$HOME/.config}
+    ASKED="$CFG/neoos9/boot-screen-offered"
+    if [ -f /usr/share/plymouth/themes/neoos9/neoos9.plymouth ]; then
+        # Installed already: refresh it only if this version draws it differently.
+        T=$(mktemp -d) || return 0
+        XDG_CONFIG_HOME="$CFG" "$PREFIX/bin/neoos9" plymouth-theme "$T" >/dev/null 2>&1
+        SAME=1
+        for f in "$T"/*; do cmp -s "$f" "/usr/share/plymouth/themes/neoos9/$(basename "$f")" || SAME=0; done
+        rm -rf "$T"
+        [ "$SAME" = 1 ] && return 0
+        echo "Updating the NeoOS boot screen…"
+    else
+        [ "$BOOT_SCREEN" = default ] && [ "$UPDATE" = 1 ] && [ -f "$ASKED" ] && return 0
+        mkdir -p "$CFG/neoos9" && : > "$ASKED"
+        if [ "$BOOT_SCREEN" = default ] && [ -t 0 ]; then
+            echo "NeoOS can show its own boot screen as your computer starts. This installs"
+            echo "Plymouth and adds \"splash\" to your kernel options."
+            printf "Use the NeoOS boot screen? [Y/n] "
             read -r ANSWER || ANSWER=n
+            case "$ANSWER" in [nN]*) echo "(Run ./install.sh --boot-screen to set it up later.)"; return 0 ;; esac
         fi
-        case "$ANSWER" in [nN]*) return 0 ;; esac
+        echo "Installing the NeoOS boot screen…"
     fi
-    echo "Installing the NeoOS boot screen…"
-    $SUDOCMD "$PREFIX/bin/neoos9" plymouth-theme /usr/share/plymouth/themes/neoos9 || { echo "(Could not write the boot screen.)"; return 0; }
-    $SUDOCMD plymouth-set-default-theme -R neoos9 >/dev/null || echo "(Could not rebuild the initramfs; run: sudo plymouth-set-default-theme -R neoos9)"
+    $SUDOCMD sh session/boot-screen.sh "$PREFIX/bin/neoos9" "$CFG" || echo "(The boot screen could not be set up.)"
 }
-[ "$BOOT_SCREEN" = 1 ] && setup_boot_screen
+[ "$BOOT_SCREEN" != 0 ] && setup_boot_screen
 # A fresh install replaces any build waiting from Software Update.
 rm -rf "$HOME/.local/share/neoos9/update"
 
