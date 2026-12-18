@@ -416,7 +416,7 @@ setup_login_screen() {
 setup_boot_screen() {
     CFG=${XDG_CONFIG_HOME:-$HOME/.config}
     ASKED="$CFG/neoos9/boot-screen-offered"
-    if [ -f /usr/share/plymouth/themes/neoos9/neoos9.plymouth ]; then
+    if [ -f /usr/share/plymouth/themes/neoos9/neoos9.plymouth ] && [ "$BOOT_SCREEN" != 1 ]; then
         # Installed already: refresh it only if this version draws it differently.
         T=$(mktemp -d) || return 0
         XDG_CONFIG_HOME="$CFG" "$PREFIX/bin/neoos9" plymouth-theme "$T" >/dev/null 2>&1
@@ -437,7 +437,7 @@ setup_boot_screen() {
         fi
         echo "Installing the NeoOS boot screen…"
     fi
-    $SUDOCMD sh session/boot-screen.sh "$PREFIX/bin/neoos9" "$CFG" || echo "(The boot screen could not be set up.)"
+    $SUDOCMD sh session/boot-screen.sh "$PREFIX/bin/neoos9" "$CFG" || echo "(The boot screen could not be set up: see /var/log/neoos9-boot-screen.log.)"
 }
 [ "$BOOT_SCREEN" != 0 ] && setup_boot_screen
 # A fresh install replaces any build waiting from Software Update.
