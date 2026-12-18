@@ -155,7 +155,7 @@ impl App for QuickLook {
                 if ui.key(Key::PageUp) {
                     self.scroll = (self.scroll - vis).max(0);
                 }
-                ui.c.push(area.inset(1));
+                ui.c.push_clip(area.inset(1));
                 for (i, l) in lines.iter().skip(self.scroll as usize).take(vis as usize + 1).enumerate() {
                     f.draw(ui.c, 12, 20 + i as i32 * lh, l, BLACK);
                 }

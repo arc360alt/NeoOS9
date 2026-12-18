@@ -491,7 +491,7 @@ impl Panel {
     fn appearance(&mut self, ui: &mut Ui) {
         let (w, h) = (ui.w, ui.h);
         let mut tab = self.tab;
-        let pane = ui.tabs(Rect::new(10, 10, w - 20, h - 20), &["Appearance", "Desktop", "Sound", "Options"], &mut tab);
+        let pane = ui.tabs(Rect::new(10, 10, w - 20, h - 20), &["Appearance", "Fonts", "Desktop", "Sound", "Options"], &mut tab);
         self.tab = tab;
         let (px, py) = (pane.x + 14, pane.y + 14);
         let s = ui.cx.settings.clone();
@@ -546,6 +546,49 @@ impl Panel {
                 ui.image(&Image { w: c.w, h: c.h, px: c.px }, pr.x, pr.y);
             }
             1 => {
+                // Mac OS 9's Fonts tab: the system fonts are the Platinum
+                // bitmaps; outline fonts are smoothed only at or above a size.
+                ui.label(px, py + 14, "Large System Font:");
+                ui.label_bold(px + 150, py + 14, "Charcoal (Platinum System, 12)");
+                ui.label(px, py + 38, "Small System Font:");
+                ui.label(px + 150, py + 38, "Geneva (Platinum Views, 9)");
+                ui.label(px, py + 62, "Views Font:");
+                ui.label(px + 150, py + 62, "Geneva (Platinum Views, 9)");
+                ui.separator(px, pane.right() - 14, py + 80);
+                let mut smooth = s.bool_or("smooth-fonts", true);
+                if ui.checkbox(px, py + 92, "Smooth all fonts on screen", &mut smooth) {
+                    change_settings(ui.cx, |s| s.set_bool("smooth-fonts", smooth));
+                }
+                ui.label(px + 22, py + 132, "Smooth fonts of size");
+                let sizes = ["9", "10", "12", "14", "18", "24"];
+                let opts: Vec<String> = sizes.iter().map(|v| format!("{v} and above")).collect();
+                let cur = s.int_or("smooth-min", 12).to_string();
+                let mut sel = sizes.iter().position(|v| *v == cur.as_str()).unwrap_or(2);
+                if smooth && ui.popup(Rect::new(px + 160, py + 118, 140, 20), &opts, &mut sel) {
+                    let v = sizes[sel];
+                    change_settings(ui.cx, |s| s.set("smooth-min", v));
+                } else if !smooth {
+                    ui.small(px + 164, py + 132, "(off: all text is crisp, as on a 1999 screen)");
+                }
+                // A sample of outline text at a few sizes.
+                let sr = Rect::new(px, py + 152, pane.w - 28, pane.bottom() - py - 166);
+                if sr.h > 30 {
+                    ui.c.fill(sr, WHITE);
+                    ui.c.outline(sr, BLACK);
+                    ui.c.push_clip(sr.inset(1));
+                    let mut y = sr.y + 4;
+                    for px_ in [10, 12, 14, 18, 24] {
+                        let f = font::sized(font::Face::Serif, px_);
+                        y += f.height;
+                        if y > sr.bottom() - 4 {
+                            break;
+                        }
+                        f.draw(ui.c, sr.x + 8, y - 3, &format!("{px_} px: The quick brown fox jumps over the lazy dog."), BLACK);
+                    }
+                    ui.c.pop();
+                }
+            }
+            2 => {
                 ui.label(px, py + 10, "Patterns:");
                 let names: Vec<String> = self.patterns.iter().map(|p| p.1.clone()).collect();
                 let rows: Vec<ListRow> = names.iter().map(|n| ListRow { text: n, icon: None, enabled: true }).collect();
@@ -604,7 +647,7 @@ impl Panel {
                 ui.small(px, pane.bottom() - 30, "Add your own patterns (PNG) to:");
                 ui.small(px, pane.bottom() - 16, &format!("{}", theme::data_dir().join("patterns").display()));
             }
-            2 => {
+            3 => {
                 ui.label(px, py + 10, "Alert Sound:");
                 let rows: Vec<ListRow> = self.sounds.iter().map(|n| ListRow { text: n, icon: None, enabled: true }).collect();
                 let lr = ui.list(Rect::new(px, py + 18, 180, pane.h - 70), &rows, &mut self.sound_list);
@@ -618,10 +661,12 @@ impl Panel {
                 self.track_ui(ui, px + 196, py, tw);
             }
             _ => {
-                let opts: [(&str, &str, bool); 8] = [
+                let opts: [(&str, &str, bool); 10] = [
                     ("collapse-double-click", "Double-click title bar to collapse windows", true),
                     ("smart-scrolling", "Smart scrolling (proportional scroll boxes)", true),
                     ("live-drag", "Show window contents while dragging", true),
+                    ("zoom-rects", "Zoom windows open from their icons", true),
+                    ("::spring", "Spring-loaded folders (open while dragging onto them)", true),
                     ("grow-box", "Show grow box on windows", true),
                     ("app-layers", "Bring all of an application's windows forward", true),
                     ("desktop-icons", "Show disks and folders on the desktop", true),
@@ -629,10 +674,18 @@ impl Panel {
                     ("::cursors", "Use Platinum pointer cursors in all applications", true),
                 ];
                 for (i, (k, label, def)) in opts.iter().enumerate() {
-                    let mut v = if *k == "::cursors" { s.str_or("cursor-theme", "NeoOS9") == "NeoOS9" } else { s.bool_or(k, *def) };
+                    let mut v = if *k == "::cursors" {
+                        s.str_or("cursor-theme", "NeoOS9") == "NeoOS9"
+                    } else if *k == "::spring" {
+                        s.int_or("spring-delay", 900) > 0
+                    } else {
+                        s.bool_or(k, *def)
+                    };
                     if ui.checkbox(px, py + 6 + i as i32 * 22, label, &mut v) {
                         let k = k.to_string();
-                        if k == "::cursors" {
+                        if k == "::spring" {
+                            change_settings(ui.cx, |s| s.set("spring-delay", if v { "900" } else { "0" }));
+                        } else if k == "::cursors" {
                             change_settings(ui.cx, |s| s.set("cursor-theme", if v { "NeoOS9" } else { "default" }));
                             self.status = "Log out and back in to change the pointer in other applications.".into();
                         } else {
@@ -640,7 +693,7 @@ impl Panel {
                         }
                     }
                 }
-                let y = py + 6 + 8 * 22 + 6;
+                let y = py + 6 + 10 * 22 + 6;
                 ui.label(px, y + 14, "Interface size:");
                 let steps = platinum::scale::STEPS;
                 let cur = s.scale();

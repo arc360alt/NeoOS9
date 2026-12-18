@@ -54,6 +54,7 @@ Builds NeoOS 9 from this folder and installs it (into /usr/local unless
       --no-deps        don't install distribution packages
       --deps-only      only install the distribution packages, then stop
       --no-login-screen  don't install or switch to the NeoOS login screen
+      --no-boot-screen   don't install the NeoOS Plymouth boot screen
       --no-sounds      don't download the Platinum sound track
       --prefix DIR     install into DIR (default /usr/local)
       --user           install for this user only (into ~/.local, no sudo
@@ -71,6 +72,7 @@ DEPS=default
 DEPS_ONLY=0
 RESTART=auto
 LOGIN_SCREEN=1
+BOOT_SCREEN=1
 SOUNDS=1
 ACTION=install
 [ "$NEOOS9_NO_DEPS" = 1 ] && DEPS=0
@@ -84,6 +86,7 @@ while [ $# -gt 0 ]; do
         --no-deps) DEPS=0 ;;
         --deps-only) DEPS=1; DEPS_ONLY=1 ;;
         --no-login-screen) LOGIN_SCREEN=0 ;;
+        --no-boot-screen) BOOT_SCREEN=0 ;;
         --no-sounds) SOUNDS=0 ;;
         --prefix) shift; [ -n "$1" ] || { echo "--prefix needs a folder" >&2; exit 2; }; PREFIX=$1 ;;
         --prefix=*) PREFIX=${1#--prefix=} ;;
@@ -131,6 +134,10 @@ case "$ACTION" in
         for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
         $SUDOCMD rm -f /usr/share/xsessions/neoos9.desktop /usr/share/xdg-desktop-portal/portals/neoos9.portal
         $SUDOCMD rm -rf /usr/share/sddm/themes/neoos9 /etc/sddm.conf.d/zz-neoos9.conf
+        if command -v plymouth-set-default-theme >/dev/null 2>&1 && [ "$(plymouth-set-default-theme 2>/dev/null)" = neoos9 ]; then
+            $SUDOCMD plymouth-set-default-theme -R -r || true
+        fi
+        $SUDOCMD rm -rf /usr/share/plymouth/themes/neoos9
         rm -rf "$HOME/.local/share/neoos9/update"
         echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
         exit 0 ;;
@@ -399,6 +406,30 @@ setup_login_screen() {
     fi
 }
 [ "$LOGIN_SCREEN" = 1 ] && setup_login_screen
+
+# The NeoOS boot screen, a Plymouth theme. Plymouth itself needs the distro's
+# boot setup (the "splash" kernel option, and on Arch its mkinitcpio hook), so
+# it's only themed here when it's already in use.
+setup_boot_screen() {
+    if ! command -v plymouth-set-default-theme >/dev/null 2>&1; then
+        [ "$UPDATE" = 1 ] || echo "(For the NeoOS boot screen, set up Plymouth, then run ./install.sh again.)"
+        return 0
+    fi
+    CUR=$(plymouth-set-default-theme 2>/dev/null)
+    if [ "$CUR" != neoos9 ]; then
+        [ "$UPDATE" = 1 ] && return 0
+        ANSWER=y
+        if [ -t 0 ]; then
+            printf "Use the NeoOS boot screen (Plymouth; rebuilds the initramfs)? [Y/n] "
+            read -r ANSWER || ANSWER=n
+        fi
+        case "$ANSWER" in [nN]*) return 0 ;; esac
+    fi
+    echo "Installing the NeoOS boot screen…"
+    $SUDOCMD "$PREFIX/bin/neoos9" plymouth-theme /usr/share/plymouth/themes/neoos9 || { echo "(Could not write the boot screen.)"; return 0; }
+    $SUDOCMD plymouth-set-default-theme -R neoos9 >/dev/null || echo "(Could not rebuild the initramfs; run: sudo plymouth-set-default-theme -R neoos9)"
+}
+[ "$BOOT_SCREEN" = 1 ] && setup_boot_screen
 # A fresh install replaces any build waiting from Software Update.
 rm -rf "$HOME/.local/share/neoos9/update"
 

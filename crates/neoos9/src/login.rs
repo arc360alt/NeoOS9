@@ -19,7 +19,7 @@ const PASS_Y: i32 = 130;
 const FIELD_H: i32 = 22;
 const BTN_Y: i32 = H - 40;
 
-fn save(c: &Canvas, path: &Path) -> std::io::Result<()> {
+pub(crate) fn save(c: &Canvas, path: &Path) -> std::io::Result<()> {
     let mut rgba = Vec::with_capacity(c.px.len() * 4);
     for &p in &c.px {
         let a = (p >> 24) & 0xFF;

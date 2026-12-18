@@ -11,6 +11,7 @@ mod notifyd;
 mod portal;
 mod login;
 mod osd;
+mod plymouth;
 mod screenshot;
 mod updater;
 mod apps;
@@ -56,6 +57,7 @@ fn main() {
         "power" => catalog::power_main(rest),
         "update" => updater::update_now(rest),
         "login-theme" => login::run(rest),
+        "plymouth-theme" => plymouth::run(rest),
         "login-theme-update" => updater::run_theme_dialog(false),
         "intel-tear-free" => updater::run_theme_dialog(true),
         "export-art" => login::export_art(rest),

@@ -299,6 +299,7 @@ impl Settings {
             }
         }
         crate::canvas::set_dark(s.bool_or("dark-mode", false));
+        crate::canvas::set_smooth_min(if s.bool_or("smooth-fonts", true) { s.int_or("smooth-min", 12) as i32 } else { i32::MAX });
         s
     }
 

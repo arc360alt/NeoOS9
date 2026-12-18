@@ -509,7 +509,25 @@ impl Cx {
     /// Drag an image (e.g. file icons) until the button is released.
     /// Returns the root point of the drop and the top-level window there.
     pub fn drag_image(&mut self, img: &Image, hot_x: i32, hot_y: i32) -> DragResult {
-        crate::drag::run(self, img, hot_x, hot_y)
+        crate::drag::run(self, img, hot_x, hot_y, &[], 0)
+    }
+
+    /// A drag with spring-loaded folders: resting `delay_ms` on one of
+    /// `springs` (window, root rect in physical pixels) ends it early with
+    /// `spring: Some(index)`; the button is still held, so drag again.
+    pub fn drag_image_spring(&mut self, img: &Image, hot_x: i32, hot_y: i32, springs: &[(Window, platinum::Rect)], delay_ms: u64) -> DragResult {
+        crate::drag::run(self, img, hot_x, hot_y, springs, delay_ms)
+    }
+
+    /// The Mac OS "zoom rects": outlines growing from `from` to `to`
+    /// (logical root coordinates), as a window opens from an icon.
+    pub fn zoom_rects(&self, from: platinum::Rect, to: platinum::Rect) {
+        if self.settings.get("zoom-rects").map(|v| v == "0" || v == "false").unwrap_or(false) {
+            return;
+        }
+        let s = self.scale;
+        let phys = |r: platinum::Rect| platinum::Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        self.x.zoom_rects(phys(from), phys(to));
     }
 
     pub fn play_sound(&self, name: &str) {
@@ -553,6 +571,9 @@ pub struct DragResult {
     pub cancelled: bool,
     /// Option/Alt held at drop: copy instead of move.
     pub copy: bool,
+    /// The drag rested on this spring-loaded folder (an index into the
+    /// springs given): the button is still down.
+    pub spring: Option<usize>,
 }
 
 struct Win {

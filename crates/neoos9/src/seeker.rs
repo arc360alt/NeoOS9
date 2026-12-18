@@ -516,6 +516,9 @@ enum Act {
     Trash(Vec<PathBuf>),
     Rename(PathBuf, String),
     Dropped { from: WinId, keys: Vec<String>, res: neoui::DragResult, press: (i32, i32) },
+    /// Drag the selection (done by Seeker, which knows every window's
+    /// folders for spring-loading).
+    StartDrag { from: WinId, keys: Vec<String>, img: Image, hot: (i32, i32), press: (i32, i32) },
     Eject(Volume),
     Menu(String),
     SavePositions,
@@ -569,6 +572,22 @@ pub struct Seeker {
     /// Disks being mounted in the background: (name, result) when done.
     mounting: Arc<Mutex<Vec<(String, Option<Result<PathBuf, String>>)>>>,
     trash_full: bool,
+    /// A drag paused while a spring-loaded folder opens; resumed in `tick`.
+    resume_drag: Option<Drag>,
+    /// Windows that sprang open during the current drag (closed after it).
+    sprung: Vec<WinId>,
+    /// Where the next folder window zooms open from (logical root rect).
+    zoom_from: Option<Rect>,
+    /// A sprung window that hasn't drawn yet (the drag resumes after).
+    spring_wait: Option<(WinId, Instant)>,
+}
+
+struct Drag {
+    from: WinId,
+    keys: Vec<String>,
+    img: Image,
+    hot: (i32, i32),
+    press: (i32, i32),
 }
 
 // ---- persistence --------------------------------------------------------------
@@ -713,6 +732,10 @@ pub fn run(args: Vec<String>) {
             mounts_key: 0,
             mounting: Arc::new(Mutex::new(vec![])),
             trash_full: fsops::trash_count() > 0,
+            resume_drag: None,
+            sprung: vec![],
+            zoom_from: None,
+            spring_wait: None,
         };
         let reopen = s.load_state();
         s.mounts_sig = mounts_sig();
@@ -813,6 +836,9 @@ impl Seeker {
             Loc::Apps => icons::icon("applications-folder", 32),
             _ => icons::icon("folder", 32),
         };
+        if let Some(from) = self.zoom_from.take() {
+            cx.zoom_rects(from, Rect::new(x, y, w, h));
+        }
         let id = cx.open_window(WindowSpec::new(&title, w, h).at(x, y).min(200, 120).icon(icon));
         self.add_folder(cx, id, loc, false);
     }
@@ -1003,7 +1029,11 @@ impl Seeker {
 
     fn handle(&mut self, cx: &mut Cx, win: WinId, act: Act) {
         match act {
-            Act::Open(it) => self.open_item(cx, &it),
+            Act::Open(it) => {
+                self.zoom_from = self.icon_screen_rect(cx, win, &it.key);
+                self.open_item(cx, &it);
+                self.zoom_from = None;
+            }
             Act::Info(it) => self.open_info(cx, it),
             Act::Transfer { paths, dest, copy } => self.start_transfer(cx, paths, dest, copy),
             Act::Trash(paths) => self.trash_paths(cx, paths),
@@ -1038,10 +1068,76 @@ impl Seeker {
                 self.refresh_all();
             }
             Act::Dropped { from, keys, res, press } => self.dropped(cx, from, keys, res, press),
+            Act::StartDrag { from, keys, img, hot, press } => self.drag(cx, Drag { from, keys, img, hot, press }),
             Act::Menu(id) => self.menu(cx, win, &id),
             Act::SavePositions => self.save_state(cx),
         }
         cx.redraw_all();
+    }
+
+    /// An icon's rect on screen (logical root coordinates), in icon views.
+    fn icon_screen_rect(&self, cx: &Cx, win: WinId, key: &str) -> Option<Rect> {
+        let f = &self.folders[self.folder_idx(win)?];
+        let r = f.icon_local_rect(key)?;
+        let (ox, oy) = cx.window_origin(win);
+        Some(r.offset(ox, oy))
+    }
+
+    /// Drag icons, springing folders open when the pointer rests on them
+    /// (Mac OS 9's spring-loaded folders).
+    fn drag(&mut self, cx: &mut Cx, d: Drag) {
+        let delay = cx.settings.int_or("spring-delay", 900).max(0) as u64;
+        let s = cx.scale;
+        let mut targets: Vec<(WinId, Item)> = vec![];
+        let mut rects: Vec<(WinId, Rect)> = vec![];
+        for f in &self.folders {
+            if f.view != View::Icons {
+                continue;
+            }
+            let (ox, oy) = cx.window_origin(f.id);
+            for it in &f.items {
+                if (f.id == d.from && d.keys.contains(&it.key)) || it.drop_dir().is_none() {
+                    continue;
+                }
+                if !matches!(it.target, Target::Loc(Loc::Dir(_)) | Target::Path(_) | Target::Volume(_)) || matches!(&it.target, Target::Path(_) if !it.is_dir) {
+                    continue;
+                }
+                if let Some(r) = f.icon_local_rect(&it.key) {
+                    let r = r.offset(ox, oy);
+                    rects.push((f.id, Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)));
+                    targets.push((f.id, it.clone()));
+                }
+            }
+        }
+        let res = cx.drag_image_spring(&d.img, d.hot.0, d.hot.1, &rects, delay);
+        if let Some(i) = res.spring {
+            let (win, it) = targets.swap_remove(i);
+            let before: Vec<WinId> = self.folders.iter().map(|f| f.id).collect();
+            snd(Snd::Launch);
+            self.zoom_from = self.icon_screen_rect(cx, win, &it.key);
+            self.open_item(cx, &it);
+            self.zoom_from = None;
+            for f in &self.folders {
+                if !before.contains(&f.id) {
+                    self.sprung.push(f.id);
+                    self.spring_wait = Some((f.id, Instant::now()));
+                }
+            }
+            // Pick the drag up again once the new window has drawn.
+            self.resume_drag = Some(d);
+            cx.set_timer(60);
+            return;
+        }
+        self.dropped(cx, d.from, d.keys, res, d.press);
+        self.close_sprung(cx);
+    }
+
+    fn close_sprung(&mut self, cx: &mut Cx) {
+        for id in std::mem::take(&mut self.sprung) {
+            if self.folder_idx(id).is_some() {
+                Seeker::close(self, cx, id);
+            }
+        }
     }
 
     fn dropped(&mut self, cx: &mut Cx, from: WinId, keys: Vec<String>, res: neoui::DragResult, press: (i32, i32)) {
@@ -1755,6 +1851,19 @@ impl Folder {
     }
 
     /// Icon and label rectangles of an item at cell position (x, y).
+    /// An icon's 32×32 rect in window coordinates, if it's in view (icon
+    /// views only).
+    fn icon_local_rect(&self, key: &str) -> Option<Rect> {
+        if self.view != View::Icons {
+            return None;
+        }
+        let it = self.items.iter().find(|i| i.key == key)?;
+        let &(x, y) = self.pos.get(key)?;
+        let cr = self.content_rect(self.size.0, self.size.1);
+        let r = Folder::icon_rects(it, x, y, false).0.offset(cr.x - self.scroll.0, cr.y - self.scroll.1);
+        r.intersects(&cr).then_some(r)
+    }
+
     fn icon_rects(it: &Item, x: i32, y: i32, wide: bool) -> (Rect, Rect) {
         let f = font::views();
         let label = if wide { it.name.clone() } else { f.truncate_middle(&it.name, CELL_W - 6) };
@@ -2008,8 +2117,7 @@ impl Folder {
                         let press = (p.x, p.y);
                         self.press = None;
                         ui.cancel_press();
-                        let res = ui.cx.drag_image(&img, hx, hy);
-                        acts.push(Act::Dropped { from: ui.win, keys, res, press });
+                        acts.push(Act::StartDrag { from: ui.win, keys, img, hot: (hx, hy), press });
                     }
                 } else if let Some(m) = self.marquee.as_mut() {
                     m.2 = mx;
@@ -2417,6 +2525,11 @@ fn sort_vec(v: &mut [Item], sort: Sort) {
 
 impl App for Seeker {
     fn ui(&mut self, ui: &mut Ui) {
+        if self.spring_wait.is_some_and(|w| w.0 == ui.win) && self.resume_drag.is_some() {
+            // Drawn now (this pass): carry on dragging right after it.
+            self.spring_wait = None;
+            ui.cx.set_timer(20);
+        }
         let win = ui.win;
         if let Some(i) = self.folder_idx(win) {
             let desktop = self.folders[i].desktop;
@@ -2562,6 +2675,25 @@ impl App for Seeker {
     }
 
     fn tick(&mut self, cx: &mut Cx) {
+        if let Some((_, t)) = self.spring_wait {
+            if self.resume_drag.is_some() && t.elapsed().as_millis() < 1500 {
+                cx.set_timer(30);
+                return;
+            }
+            self.spring_wait = None;
+        }
+        if let Some(d) = self.resume_drag.take() {
+            let (rx, ry, mask) = cx.x.query_pointer();
+            if mask & 0x100 != 0 {
+                self.drag(cx, d);
+            } else {
+                // Let go while the folder was opening: drop there.
+                let target = neoui::drag::client_at(&cx.x, rx, ry, &[]);
+                let res = neoui::DragResult { root_x: rx, root_y: ry, target, cancelled: false, copy: false, spring: None };
+                self.dropped(cx, d.from, d.keys, res, d.press);
+                self.close_sprung(cx);
+            }
+        }
         // Copy jobs.
         let mut done = vec![];
         for j in &self.jobs {

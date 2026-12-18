@@ -481,6 +481,41 @@ impl X {
         self.flush();
     }
 
+    /// Zoom rects (physical root coordinates): a trail of XOR outlines
+    /// from `from` to `to`, drawn over everything, then erased.
+    pub fn zoom_rects(&self, from: platinum::Rect, to: platinum::Rect) {
+        let Ok(gc) = self.conn.generate_id() else { return };
+        let aux = CreateGCAux::new().function(GX::XOR).foreground(0x00FF_FFFF).subwindow_mode(SubwindowMode::INCLUDE_INFERIORS).line_width(1);
+        if self.conn.create_gc(gc, self.root, &aux).is_err() {
+            return;
+        }
+        const STEPS: i32 = 10;
+        const TRAIL: usize = 3;
+        let at = |i: i32| {
+            // Ease out: quick at first, settling at the window.
+            let t = 1.0 - (1.0 - i as f32 / STEPS as f32).powi(2);
+            let l = |a: i32, b: i32| a + ((b - a) as f32 * t) as i32;
+            Rectangle { x: l(from.x, to.x) as i16, y: l(from.y, to.y) as i16, width: l(from.w, to.w).max(1) as u16, height: l(from.h, to.h).max(1) as u16 }
+        };
+        let mut shown: VecDeque<Rectangle> = VecDeque::new();
+        for i in 0..=STEPS {
+            let r = at(i);
+            let _ = self.conn.poly_rectangle(self.root, gc, &[r]);
+            shown.push_back(r);
+            if shown.len() > TRAIL {
+                let o = shown.pop_front().unwrap();
+                let _ = self.conn.poly_rectangle(self.root, gc, &[o]);
+            }
+            let _ = self.conn.flush();
+            std::thread::sleep(std::time::Duration::from_millis(14));
+        }
+        for o in shown {
+            let _ = self.conn.poly_rectangle(self.root, gc, &[o]);
+        }
+        let _ = self.conn.free_gc(gc);
+        self.flush();
+    }
+
     pub fn bell(&self) {
         let _ = self.conn.bell(0);
         self.flush();

@@ -361,7 +361,8 @@ impl Font {
     fn draw_glyph(&self, cv: &mut Canvas, g: &Glyph, x: i32, baseline: i32, color: Color, italic: bool) {
         let x = x + g.left;
         let color = crate::canvas::ink(color);
-        if !g.alpha.is_empty() {
+        let smooth = self.src.as_ref().is_some_and(|s| s.1 >= crate::canvas::smooth_min() as f32);
+        if !g.alpha.is_empty() && smooth {
             let rgb = color & 0x00FF_FFFF;
             for j in 0..g.rows.len() {
                 let y = baseline + g.top + j as i32;

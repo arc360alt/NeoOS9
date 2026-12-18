@@ -22,6 +22,16 @@ static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Dark mode ("Graphite Night"): drawing colours are remapped as they're
 /// drawn, so every Platinum surface and line turns dark without each
 /// widget knowing. Images (icons, pictures, patterns) are left alone.
+/// Outline fonts are anti-aliased only at or above this pixel size
+/// (Appearance ▸ Fonts; i32::MAX = never, as on a 1999 screen).
+static SMOOTH_MIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(12);
+pub fn set_smooth_min(px: i32) {
+    SMOOTH_MIN.store(px, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn smooth_min() -> i32 {
+    SMOOTH_MIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn set_dark(on: bool) {
     DARK.store(on, std::sync::atomic::Ordering::Relaxed);
 }

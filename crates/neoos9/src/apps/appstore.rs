@@ -254,7 +254,7 @@ impl Store {
         let total = y + if col > 0 { card_h } else { 0 };
         let max = (total - area.h).max(0);
         self.scroll = (self.scroll + ui.take_scroll(area) * 24).clamp(0, max);
-        ui.c.push(area);
+        ui.c.push_clip(area);
         for (x, yy, cat, idx) in items {
             let (x, yy) = (area.x + 6 + x, area.y + yy - self.scroll);
             if yy > area.bottom() || yy + card_h < area.y {
