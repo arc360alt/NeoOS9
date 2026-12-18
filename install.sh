@@ -120,6 +120,24 @@ restart_desktop() {
     "$PREFIX/bin/neoos9" restart-desktop || echo "(Could not restart it; log out and back in to use the new version.)"
 }
 
+# Ask for the password once, now, instead of in the middle of the build's
+# output: a sudo prompt nobody sees times out, and each time-out counts as a
+# failed password, so a few of them lock the account for a while (faillock)
+# and even the right password is then refused. Then keep sudo's login
+# fresh until the script ends, so it doesn't ask again.
+sudo_once() {
+    [ "$(id -u)" = 0 ] && return 0
+    [ "$SUDOCMD" = sudo ] || return 0      # the graphical installer answers for itself
+    [ -n "${SUDO_KEEPALIVE:-}" ] && return 0
+    if ! sudo -n -v 2>/dev/null; then
+        echo "NeoOS needs your password to install its system files (asked once, now)."
+        sudo -v || { echo "Couldn't get administrator rights; nothing was changed." >&2; exit 1; }
+    fi
+    ( while kill -0 $$ 2>/dev/null; do sudo -n -v 2>/dev/null; sleep 50; done ) &
+    SUDO_KEEPALIVE=$!
+    trap 'kill "$SUDO_KEEPALIVE" 2>/dev/null' EXIT
+}
+
 case "$ACTION" in
     restart) restart_desktop; exit 0 ;;
     version)
@@ -131,6 +149,7 @@ case "$ACTION" in
         fi
         exit 0 ;;
     uninstall)
+        sudo_once
         $SUDO rm -f "$PREFIX/bin/neoos9" "$PREFIX/bin/neoos9-webview"
         $SUDO rm -rf "$PREFIX/share/neoos9" "$PREFIX/share/themes/NeoOS9" "$PREFIX/share/icons/NeoOS9"
         for a in $APPS seeker; do $SUDO rm -f "$PREFIX/share/applications/neoos9-$a.desktop"; done
@@ -143,6 +162,8 @@ case "$ACTION" in
         echo "NeoOS 9 removed. Your settings are still in ~/.config/neoos9."
         exit 0 ;;
 esac
+
+sudo_once
 
 # --update: the newest version from GitHub first.
 if [ "$UPDATE" = 1 ]; then
