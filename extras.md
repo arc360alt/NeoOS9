@@ -2,29 +2,21 @@ Modern features that could wear a classic look
 
 Everyday conveniences
 
-Clipboard history: a classic-looking window listing recent copies.
 Night Shift: warmer colors in the evening, as a Control Strip module plus a Monitors option.
-Do Not Disturb: a Control Strip toggle that holds notifications, with a "Notification Center" window styled like a 1999 log.
-Screen recording: an add-on to the existing screenshot tool, as a Control Strip button.
-Window snapping and tiling: drag a window to an edge to fill half the screen. The title bar and outline drag stay Platinum.
 Virtual desktops: a small switcher as a Control Strip module.
 System and hardware
 
 Battery health and power profiles (power-saver / balanced / performance) in Energy Saver.
 Display brightness and volume sliders in the Control Strip, plus brightness/volume keys showing the classic on-screen display.
-Night-time auto-update in Software Update, plus a "What's New" window after an update.
 Firmware updates through fwupd, listed inside Software Update.
 Phone pairing: file transfer and notifications through KDE Connect's protocol, shown as a Platinum panel.
 Files
 
-Tabs in Seeker windows, drawn as Platinum folder tabs.
 Cloud and network folders (Google Drive, Nextcloud, WebDAV) through GVFS, shown as ordinary server volumes.
 Trash recovery ("Put Back"), plus a Trash that empties itself after 30 days.
-Time Machine-style backups: a "Backup" control panel running rsync or restic, with a classic progress window.
 Apps
 
 Mail app, plain and Platinum, syncing with modern accounts over IMAP (and CalDAV sync for Calendar).
-Password manager: extending the Keychain control panel to hold Wi-Fi and website passwords through the Secret Service.
 Polish
 
 Accessibility: zoom, high contrast and a screen-reader hook.

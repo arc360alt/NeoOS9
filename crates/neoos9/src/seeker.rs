@@ -27,6 +27,8 @@ const CELL_W: i32 = 84;
 const CELL_H: i32 = 64;
 const HEADER_H: i32 = 21;
 const COLHDR_H: i32 = 18;
+/// The folder tabs along a window's top, when it has more than one.
+const TAB_H: i32 = 22;
 const ROW_H: i32 = 19;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -507,6 +509,10 @@ struct Folder {
     fit_size: (i32, i32),
     /// The desktop: the main display's area (logical), where icons line up.
     desk_area: Option<Rect>,
+    /// A tab of a window showing another tab now.
+    tab_hidden: bool,
+    /// Where the folder's view starts (below the window's tabs).
+    top: i32,
 }
 
 enum Act {
@@ -580,6 +586,9 @@ pub struct Seeker {
     zoom_from: Option<Rect>,
     /// A sprung window that hasn't drawn yet (the drag resumes after).
     spring_wait: Option<(WinId, Instant)>,
+    /// Background tabs to reopen at start: (key of their window's shown
+    /// folder, the tab's folder).
+    restore_tabs: Vec<(String, Loc)>,
 }
 
 struct Drag {
@@ -621,6 +630,10 @@ impl Seeker {
                     if let Some(l) = Loc::parse(f[0]) {
                         open.push(l);
                     }
+                } else if let Some(main) = f[7].strip_prefix("t:") {
+                    if let Some(l) = Loc::parse(f[0]) {
+                        self.restore_tabs.push((main.to_string(), l));
+                    }
                 }
             }
         }
@@ -647,7 +660,14 @@ impl Seeker {
             let (x, y) = cx.window_origin(f.id);
             self.win_state.insert(f.loc.key(), (x, y, f.size.0, f.size.1, f.view, f.sort));
         }
-        let open: HashSet<String> = self.folders.iter().filter(|f| !f.desktop).map(|f| f.loc.key()).collect();
+        let open: HashSet<String> = self.folders.iter().filter(|f| !f.desktop && !f.tab_hidden).map(|f| f.loc.key()).collect();
+        // Background tabs: "t:" and the key of the tab their window shows.
+        let tabs: HashMap<String, String> = self
+            .folders
+            .iter()
+            .filter(|f| f.tab_hidden)
+            .filter_map(|f| self.folders.iter().find(|g| g.id == f.id && !g.tab_hidden).map(|g| (f.loc.key(), g.loc.key())))
+            .collect();
         let mut out = String::new();
         for (k, (x, y, w, h, v, s)) in &self.win_state {
             let view = if *v == View::List { "list" } else { "icons" };
@@ -657,7 +677,14 @@ impl Seeker {
                 Sort::Size => "size",
                 Sort::Kind => "kind",
             };
-            out.push_str(&format!("{k}\t{x}\t{y}\t{w}\t{h}\t{view}\t{sort}\t{}\n", if open.contains(k) { 1 } else { 0 }));
+            let o = if open.contains(k) {
+                "1".to_string()
+            } else if let Some(m) = tabs.get(k) {
+                format!("t:{m}")
+            } else {
+                "0".into()
+            };
+            out.push_str(&format!("{k}\t{x}\t{y}\t{w}\t{h}\t{view}\t{sort}\t{o}\n"));
         }
         let _ = std::fs::create_dir_all(platinum::theme::config_dir());
         let _ = std::fs::write(state_path(), out);
@@ -736,6 +763,7 @@ pub fn run(args: Vec<String>) {
             sprung: vec![],
             zoom_from: None,
             spring_wait: None,
+            restore_tabs: vec![],
         };
         let reopen = s.load_state();
         s.mounts_sig = mounts_sig();
@@ -751,6 +779,14 @@ pub fn run(args: Vec<String>) {
                     continue;
                 }
                 s.open_loc(cx, l);
+            }
+            for (main, l) in std::mem::take(&mut s.restore_tabs) {
+                if matches!(&l, Loc::Dir(p) if !p.exists()) {
+                    continue;
+                }
+                if let Some(id) = s.folders.iter().find(|f| !f.desktop && f.loc.key() == main).map(|f| f.id) {
+                    s.new_tab(cx, id, l, false, true);
+                }
             }
         }
         for p in paths {
@@ -811,6 +847,8 @@ impl Seeker {
             size: cx.size(id),
             fit_size: (0, 0),
             desk_area: None,
+            tab_hidden: false,
+            top: 0,
         };
         if matches!(loc, Loc::Apps) {
             let _ = self.apps();
@@ -820,8 +858,11 @@ impl Seeker {
     }
 
     fn open_loc(&mut self, cx: &mut Cx, loc: Loc) {
-        if let Some(f) = self.folders.iter().find(|f| f.loc == loc && !f.desktop) {
-            cx.activate(f.id);
+        if let Some(i) = self.folders.iter().position(|f| f.loc == loc && !f.desktop) {
+            if self.folders[i].tab_hidden {
+                self.select_tab(cx, i);
+            }
+            cx.activate(self.folders[i].id);
             return;
         }
         let title = loc.title();
@@ -917,8 +958,153 @@ impl Seeker {
         }
     }
 
+    /// The folder a window shows (its selected tab).
     fn folder_idx(&self, id: WinId) -> Option<usize> {
-        self.folders.iter().position(|f| f.id == id)
+        self.folders.iter().position(|f| f.id == id && !f.tab_hidden)
+    }
+
+    /// A window's tabs, in order (indices into `folders`).
+    fn tabs_of(&self, win: WinId) -> Vec<usize> {
+        self.folders.iter().enumerate().filter(|(_, f)| f.id == win && !f.desktop).map(|(i, _)| i).collect()
+    }
+
+    /// Open `loc` as a new tab of `win` (with `dedupe`, show its tab if it
+    /// has one already).
+    fn new_tab(&mut self, cx: &mut Cx, win: WinId, loc: Loc, select: bool, dedupe: bool) {
+        if let Some(i) = self.tabs_of(win).into_iter().find(|&i| dedupe && self.folders[i].loc == loc) {
+            if select {
+                self.select_tab(cx, i);
+            }
+            return;
+        }
+        let before = self.folder_idx(win);
+        self.add_folder(cx, win, loc, false);
+        let n = self.folders.len() - 1;
+        if select {
+            self.select_tab(cx, n);
+        } else {
+            self.folders[n].tab_hidden = true;
+            if let Some(b) = before {
+                self.folders[b].tab_hidden = false;
+            }
+        }
+        snd(Snd::NewFolder);
+        cx.redraw(win);
+    }
+
+    /// Show tab `i` in its window.
+    fn select_tab(&mut self, cx: &mut Cx, i: usize) {
+        let win = self.folders[i].id;
+        for j in self.tabs_of(win) {
+            self.folders[j].tab_hidden = j != i;
+        }
+        let title = self.folders[i].loc.title();
+        cx.set_title(win, &title);
+        cx.redraw(win);
+    }
+
+    /// Close one tab; the last one closes its window.
+    fn close_tab(&mut self, cx: &mut Cx, i: usize) {
+        let win = self.folders[i].id;
+        let tabs = self.tabs_of(win);
+        if tabs.len() <= 1 {
+            self.close(cx, win);
+            return;
+        }
+        let pos = tabs.iter().position(|&t| t == i).unwrap_or(0);
+        let was_shown = !self.folders[i].tab_hidden;
+        self.save_state(cx);
+        self.folders.remove(i);
+        if was_shown {
+            let tabs = self.tabs_of(win);
+            let next = tabs[pos.min(tabs.len() - 1)];
+            self.select_tab(cx, next);
+        }
+        cx.redraw(win);
+    }
+
+    /// The tabs along the top of a window with more than one: Platinum
+    /// folder tabs, the selected one joined to the window below it.
+    fn tab_bar(&mut self, ui: &mut Ui, win: WinId) {
+        let tabs = self.tabs_of(win);
+        let shown = tabs.len() >= 2;
+        for &i in &tabs {
+            self.folders[i].top = if shown { TAB_H } else { 0 };
+        }
+        if !shown {
+            return;
+        }
+        let w = ui.w;
+        let c = &mut *ui.c;
+        c.fill(Rect::new(0, 0, w, TAB_H), gray(0xA));
+        c.hline(0, w - 1, TAB_H - 1, BLACK);
+        let add = Rect::new(w - 24, 3, 18, TAB_H - 4);
+        let n = tabs.len() as i32;
+        let tw = ((w - 32) / n).clamp(60, 190);
+        let f = font::views();
+        let mut acts: Vec<(usize, bool)> = vec![];
+        let (mx, my) = ui.mouse();
+        for (k, &i) in tabs.iter().enumerate() {
+            let fo = &self.folders[i];
+            let sel = !fo.tab_hidden;
+            let x0 = 4 + k as i32 * (tw - 6);
+            let r = Rect::new(x0, 3, tw, TAB_H - 3);
+            // Slanted sides, like a file folder's tab.
+            let body = if sel { gray(0xD) } else { gray(0xB) };
+            let c = &mut *ui.c;
+            for y in 0..r.h {
+                let inset = (r.h - y) / 3;
+                c.hline(r.x + inset, r.right() - 1 - inset, r.y + y, body);
+                c.put(r.x + inset, r.y + y, BLACK);
+                c.put(r.right() - 1 - inset, r.y + y, BLACK);
+                if y > 0 && sel {
+                    c.put(r.x + inset + 1, r.y + y, WHITE);
+                }
+            }
+            let top_in = r.h / 3;
+            c.hline(r.x + top_in, r.right() - 1 - top_in, r.y, BLACK);
+            if sel {
+                c.hline(r.x + top_in + 1, r.right() - 2 - top_in, r.y + 1, WHITE);
+                // Open into the window below.
+                c.hline(r.x + 1, r.right() - 2, TAB_H - 1, gray(0xD));
+            }
+            // A little close box, then the folder's icon and name.
+            let cb = Rect::new(r.x + top_in + 5, r.y + 5, 9, 9);
+            c.fill(cb, body);
+            c.outline(cb, if sel { BLACK } else { gray(6) });
+            if let Some(ic) = icons::icon(if fo.loc == Loc::Trash { "trash-empty" } else { "folder" }, 16) {
+                c.image(&ic, cb.right() + 4, r.y + 1);
+            }
+            let tx = cb.right() + 23;
+            let label = f.truncate(&fo.loc.title(), r.right() - top_in - 4 - tx);
+            f.draw(c, tx, r.y + 13, &label, if sel { BLACK } else { gray(4) });
+            if ui.pressed_in(cb.inset(-2)) {
+                acts.push((i, true));
+            } else if ui.pressed_in(r) && !sel && !(mx >= add.x && my < TAB_H) {
+                acts.push((i, false));
+            }
+        }
+        // The new tab button.
+        let down = ui.mouse_down() && ui.hover(add);
+        ui.c.fill(add, if down { gray(8) } else { gray(0xC) });
+        ui.c.outline(add, BLACK);
+        let (ax, ay) = (add.x + add.w / 2, add.y + add.h / 2);
+        ui.c.hline(ax - 3, ax + 3, ay, BLACK);
+        ui.c.vline(ax, ay - 3, ay + 3, BLACK);
+        let add_click = ui.clicked(add, 77);
+        for (i, close) in acts {
+            if close {
+                self.close_tab(ui.cx, i);
+            } else {
+                self.select_tab(ui.cx, i);
+            }
+            ui.cancel_press();
+            return;
+        }
+        if add_click {
+            let loc = self.folder_idx(win).map(|i| self.folders[i].loc.clone()).filter(|l| l.dir().is_some()).unwrap_or(Loc::Dir(platinum::theme::home()));
+            self.new_tab(ui.cx, win, loc, true, false);
+        }
     }
 
     fn refresh_all(&mut self) {
@@ -1091,7 +1277,7 @@ impl Seeker {
         let mut targets: Vec<(WinId, Item)> = vec![];
         let mut rects: Vec<(WinId, Rect)> = vec![];
         for f in &self.folders {
-            if f.view != View::Icons {
+            if f.view != View::Icons || f.tab_hidden {
                 continue;
             }
             let (ox, oy) = cx.window_origin(f.id);
@@ -1233,6 +1419,37 @@ impl Seeker {
         let cur_dir = fi.and_then(|i| self.folders[i].loc.dir());
         match id {
             "s.new_window" => self.open_loc(cx, Loc::Dir(platinum::theme::home())),
+            "s.new_tab" => {
+                // A new tab of this window (from the desktop: a new window).
+                match self.folder_idx(win).filter(|&i| !self.folders[i].desktop) {
+                    Some(i) => {
+                        let loc = Some(self.folders[i].loc.clone()).filter(|l| l.dir().is_some()).unwrap_or(Loc::Dir(platinum::theme::home()));
+                        self.new_tab(cx, win, loc, true, false);
+                    }
+                    None => self.open_loc(cx, Loc::Dir(platinum::theme::home())),
+                }
+            }
+            "s.open_tab" => {
+                // Folders in the selection, as tabs of this window.
+                let dirs: Vec<Loc> = sel.iter().filter_map(|it| it.drop_dir()).map(Loc::Dir).collect();
+                let host = self.folder_idx(win).filter(|&i| !self.folders[i].desktop).map(|i| self.folders[i].id);
+                for (k, l) in dirs.into_iter().enumerate() {
+                    match host {
+                        Some(h) => self.new_tab(cx, h, l, k == 0, true),
+                        None => self.open_loc(cx, l),
+                    }
+                }
+            }
+            "s.next_tab" | "s.prev_tab" => {
+                let tabs = self.tabs_of(win);
+                if let Some(p) = self.folder_idx(win).and_then(|i| tabs.iter().position(|&t| t == i)) {
+                    let n = tabs.len();
+                    if n > 1 {
+                        let q = if id == "s.next_tab" { (p + 1) % n } else { (p + n - 1) % n };
+                        self.select_tab(cx, tabs[q]);
+                    }
+                }
+            }
             "s.new_folder" => {
                 if let Some(d) = cur_dir {
                     match fsops::new_folder(&d) {
@@ -1272,7 +1489,9 @@ impl Seeker {
             }
             "s.close" => {
                 if let Some(i) = self.folder_idx(win) {
-                    if !self.folders[i].desktop {
+                    if self.tabs_of(win).len() > 1 {
+                        self.close_tab(cx, i);
+                    } else if !self.folders[i].desktop {
                         self.close(cx, win);
                     }
                 } else {
@@ -1505,7 +1724,8 @@ impl Seeker {
             let in_trash = sel.iter().any(|i| i.path().map(|p| p.starts_with(fsops::trash_files())).unwrap_or(false));
             let vol = sel.iter().any(|i| matches!(&i.target, Target::Volume(v) if v.removable));
             let files: Vec<&Item> = sel.iter().copied().filter(|i| i.path().is_some()).collect();
-            let mut v = vec![MenuItem::new("s.open", "Open"), MenuItem::new("s.info", "Get Info"), MenuItem::new("s.quicklook", "Quick Look").enabled(!files.is_empty()), MenuItem::sep()];
+            let dirs = sel.iter().any(|i| i.drop_dir().is_some());
+            let mut v = vec![MenuItem::new("s.open", "Open"), MenuItem::new("s.open_tab", "Open in New Tab").enabled(dirs && !f.desktop), MenuItem::new("s.info", "Get Info"), MenuItem::new("s.quicklook", "Quick Look").enabled(!files.is_empty()), MenuItem::sep()];
             if in_trash {
                 v.push(MenuItem::new("s.put_away", "Put Away"));
             } else {
@@ -1573,7 +1793,8 @@ impl Seeker {
                 return;
             }
             self.save_state(cx);
-            self.folders.remove(i);
+            // The window and all its tabs.
+            self.folders.retain(|f| f.id != win || f.desktop);
             self.save_state(cx);
         }
         self.infos.retain(|i| i.id != win);
@@ -1696,7 +1917,7 @@ impl Folder {
         if self.desktop {
             return Rect::new(0, 0, w, h);
         }
-        let top = HEADER_H + if self.view == View::List { COLHDR_H } else { 0 };
+        let top = self.top + HEADER_H + if self.view == View::List { COLHDR_H } else { 0 };
         Rect::new(0, top, w - 15, h - top - 15)
     }
 
@@ -1886,7 +2107,7 @@ impl Folder {
             let i = (y - cr.y + sy) / ROW_H;
             return rows.get(i as usize).map(|r| r.1.clone());
         }
-        let (px, py) = (x + sx, y + sy - if self.desktop { 0 } else { HEADER_H });
+        let (px, py) = (x + sx, y + sy - if self.desktop { 0 } else { self.top + HEADER_H });
         for it in self.items.iter().rev() {
             if let Some(&(ix, iy)) = self.pos.get(&it.key) {
                 let (ir, lr) = Folder::icon_rects(it, ix, iy, self.sel.contains(&it.key));
@@ -1953,7 +2174,7 @@ impl Folder {
             ui.fill(cr, WHITE);
         }
         if !self.desktop {
-            ui.placard(Rect::new(0, 0, w, HEADER_H), &self.header_text());
+            ui.placard(Rect::new(0, self.top, w, HEADER_H), &self.header_text());
         }
         // Scroll extents.
         let (content_w, content_h) = if self.view == View::List && !self.desktop {
@@ -2196,7 +2417,7 @@ impl Folder {
                 self.draw_columns(ui, w);
             }
             let mut sy = self.scroll.1;
-            if ui.scrollbar(Rect::new(w - 16, HEADER_H - 1, 16, h - HEADER_H - 14), true, &mut sy, max_y, cr.h, ROW_H) {
+            if ui.scrollbar(Rect::new(w - 16, self.top + HEADER_H - 1, 16, h - self.top - HEADER_H - 14), true, &mut sy, max_y, cr.h, ROW_H) {
                 self.scroll.1 = sy;
             }
             let mut sx = self.scroll.0;
@@ -2223,7 +2444,7 @@ impl Folder {
             return x > 40;
         }
         let (sx, sy) = self.scroll;
-        let top = if self.desktop { 0 } else { HEADER_H };
+        let top = if self.desktop { 0 } else { self.top + HEADER_H };
         if let Some(&(ix, iy)) = self.pos.get(&it.key) {
             let (_, lr) = Folder::icon_rects(it, ix, iy, true);
             return lr.contains(x + sx, y + sy - top);
@@ -2314,7 +2535,7 @@ impl Folder {
 
     fn select_in(&mut self, r: Rect) {
         let (sx, sy) = self.scroll;
-        let top = if self.desktop { 0 } else { HEADER_H };
+        let top = if self.desktop { 0 } else { self.top + HEADER_H };
         if self.view == View::List && !self.desktop {
             let (w, h) = self.size;
             let cr = self.content_rect(w, h);
@@ -2342,7 +2563,7 @@ impl Folder {
 
     fn drag_image(&self, keys: &[String], px: i32, py: i32) -> (Image, i32, i32) {
         let (sx, sy) = self.scroll;
-        let top = if self.desktop { 0 } else { HEADER_H };
+        let top = if self.desktop { 0 } else { self.top + HEADER_H };
         if self.view == View::Icons || self.desktop {
             let mut bb: Option<Rect> = None;
             let mut parts = vec![];
@@ -2439,7 +2660,7 @@ impl Folder {
     }
 
     fn draw_columns(&mut self, ui: &mut Ui, w: i32) {
-        let y = HEADER_H;
+        let y = self.top + HEADER_H;
         let f = font::views();
         let cols = self.columns(w);
         ui.c.hline(0, w - 1, y, gray(1));
@@ -2533,6 +2754,9 @@ impl App for Seeker {
             ui.cx.set_timer(20);
         }
         let win = ui.win;
+        if self.folder_idx(win).is_some() {
+            self.tab_bar(ui, win);
+        }
         if let Some(i) = self.folder_idx(win) {
             let desktop = self.folders[i].desktop;
             if desktop {
@@ -2597,14 +2821,16 @@ impl App for Seeker {
         let is_list = f.map(|f| f.view == View::List).unwrap_or(false);
         let sort = f.map(|f| f.sort).unwrap_or(Sort::Name);
         let is_folder = f.map(|f| !f.desktop).unwrap_or(false);
+        let ntabs = self.tabs_of(win).len();
         vec![
             Menu::new(
                 "File",
                 vec![
                     MenuItem::new("s.new_window", "New Seeker Window"),
+                    MenuItem::new("s.new_tab", "New Tab").key("T"),
                     MenuItem::new("s.new_folder", "New Folder").key("N").enabled(can_new),
                     MenuItem::new("s.open", "Open").key("O").enabled(has_sel),
-                    MenuItem::new("s.close", "Close Window").key("W").enabled(is_folder || f.is_none()),
+                    MenuItem::new("s.close", if ntabs > 1 { "Close Tab" } else { "Close Window" }).key("W").enabled(is_folder || f.is_none()),
                     MenuItem::new("s.close_all", "Close All Windows").key("alt+W"),
                     MenuItem::sep(),
                     MenuItem::new("s.info", "Get Info").key("I").enabled(has_sel),
@@ -2646,6 +2872,9 @@ impl App for Seeker {
                     ]),
                     MenuItem::sep(),
                     MenuItem::new("s.refresh", "Refresh").key("R"),
+                    MenuItem::sep(),
+                    MenuItem::new("s.next_tab", "Next Tab").key("shift+]").enabled(ntabs > 1),
+                    MenuItem::new("s.prev_tab", "Previous Tab").key("shift+[").enabled(ntabs > 1),
                 ],
             ),
             Menu::new(

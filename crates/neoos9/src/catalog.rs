@@ -36,6 +36,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "puzzle", name: "Puzzle", icon: "app-jigsaw", kind: Kind::Accessory, about: "The sliding tile puzzle." },
     Builtin { id: "keycaps", name: "Key Caps", icon: "app-keytags", kind: Kind::Accessory, about: "See which keys type which characters." },
     Builtin { id: "clock", name: "Alarm Clock", icon: "cp-datetime", kind: Kind::Accessory, about: "A clock with an alarm." },
+    Builtin { id: "clipboard", name: "Clipboard History", icon: "clipping", kind: Kind::Accessory, about: "Everything you've copied recently. Double-click a clipping to copy it again." },
+    Builtin { id: "notifications", name: "Notification Center", icon: "sf-system-logs", kind: Kind::Accessory, about: "A log of the notifications you've received, including those held while Do Not Disturb was on." },
     Builtin { id: "launcher", name: "Launcher", icon: "applications-folder", kind: Kind::Accessory, about: "Big buttons for your favourite applications." },
     Builtin { id: "sysinfo", name: "System Profiler", icon: "ext-chip", kind: Kind::App, about: "Details about this computer's hardware and software." },
     Builtin { id: "about", name: "About This Computer", icon: "neo-logo", kind: Kind::App, about: "" },
@@ -55,6 +57,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "panel:bluetooth", name: "Bluetooth", icon: "ext-bluetooth", kind: Kind::Panel, about: "Pair and connect Bluetooth devices." },
     Builtin { id: "panel:printers", name: "Printers", icon: "printer", kind: Kind::Panel, about: "Choose your default printer and add printers." },
     Builtin { id: "panel:extensions", name: "Extensions Manager", icon: "sf-extensions", kind: Kind::Panel, about: "Turn parts of NeoOS and startup programs on or off." },
+    Builtin { id: "panel:backup", name: "Backup", icon: "app-stash", kind: Kind::Panel, about: "Back up your home folder to another disk with rsync or restic, by hand or every day." },
+    Builtin { id: "panel:keychain", name: "Keychain", icon: "cp-keychain", kind: Kind::Panel, about: "Your saved Wi-Fi and website passwords, kept in the system's Secret Service." },
     Builtin { id: "panel:menu", name: "NeoOS Menu Options", icon: "cp-zacmenu", kind: Kind::Panel, about: "Items in the NeoOS menu." },
 ];
 
@@ -77,6 +81,13 @@ pub fn argv(id: &str) -> Vec<String> {
 
 pub fn launch(id: &str) {
     let _ = xdg::spawn(&argv(id), None);
+}
+
+/// Run a built-in program with arguments.
+pub fn launch_args(id: &str, args: &[String]) {
+    let mut v = argv(id);
+    v.extend(args.iter().cloned());
+    let _ = xdg::spawn(&v, None);
 }
 
 pub fn panels() -> impl Iterator<Item = &'static Builtin> {

@@ -47,6 +47,8 @@ struct Client {
     has_collapse: bool,
     has_grow: bool,
     collapsed: bool,
+    /// Minimised into the Control Strip (modern minimise, when chosen).
+    minimized: bool,
     zoom_restore: Option<(i32, i32, i32, i32)>,
     fs_restore: Option<(i32, i32, i32, i32)>,
     fullscreen: bool,
@@ -69,7 +71,9 @@ struct Client {
 
 enum Drag {
     None,
-    Move { win: Window, dx: i32, dy: i32, start: (i32, i32), moved: bool, outline: Option<Rect> },
+    /// `snap`: the half (or whole) of the screen the window will fill when
+    /// dropped at a screen edge, shown as an outline.
+    Move { win: Window, dx: i32, dy: i32, start: (i32, i32), moved: bool, outline: Option<Rect>, snap: Option<Rect> },
     Resize { win: Window, ox: i32, oy: i32, w0: i32, h0: i32, left: bool, outline: Option<Rect> },
     Box { win: Window, part: Part },
 }
@@ -102,6 +106,8 @@ struct Wm {
     /// Volume and brightness keys: keycode -> action.
     media_keys: Vec<(u8, &'static str)>,
     hidden_classes: Vec<String>,
+    /// The outline shown where a dragged window will snap (0: not made yet).
+    snap_win: Window,
 }
 
 fn atoms(wm: &Wm) -> &Atoms {
@@ -185,6 +191,7 @@ pub fn run() {
         space_keys,
         media_keys,
         hidden_classes: vec![],
+        snap_win: 0,
     };
     wm.setup_ewmh();
     wm.grab_keys();
@@ -486,6 +493,7 @@ impl Wm {
             has_collapse: true,
             has_grow: true,
             collapsed: false,
+            minimized: false,
             zoom_restore: None,
             fs_restore: None,
             fullscreen: false,
@@ -957,6 +965,9 @@ impl Wm {
                 let class = c.class.clone();
                 self.show_class(&class);
             }
+            if self.clients[&w].minimized {
+                self.unminimize(w);
+            }
             let c = &self.clients[&w];
             if c.input_hint || !c.take_focus {
                 let _ = self.x.conn.set_input_focus(InputFocus::POINTER_ROOT, w, x11rb::CURRENT_TIME);
@@ -1008,7 +1019,7 @@ impl Wm {
             self.focus(Some(p), false);
             return;
         }
-        let candidates: Vec<Window> = self.stack.iter().rev().copied().filter(|w| self.clients.get(w).map(|c| matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) && !c.hidden).unwrap_or(false)).collect();
+        let candidates: Vec<Window> = self.stack.iter().rev().copied().filter(|w| self.clients.get(w).map(|c| matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) && !c.hidden && !c.minimized).unwrap_or(false)).collect();
         let same = class.and_then(|cl| candidates.iter().copied().find(|w| self.clients[w].class == cl));
         let target = same.or_else(|| self.history.iter().rev().copied().find(|w| candidates.contains(w))).or_else(|| candidates.first().copied());
         let target = target.or_else(|| self.clients.values().find(|c| c.ty == Ty::Desktop).map(|c| c.win));
@@ -1026,7 +1037,7 @@ impl Wm {
             v.push(a._NET_WM_STATE_MAXIMIZED_HORZ);
             v.push(a._NET_WM_STATE_MAXIMIZED_VERT);
         }
-        if c.hidden {
+        if c.hidden || c.minimized {
             v.push(a._NET_WM_STATE_HIDDEN);
         }
         if c.collapsed {
@@ -1134,6 +1145,130 @@ impl Wm {
         self.apply_geometry(w);
         self.update_net_state(w);
         self.restack();
+    }
+
+    /// Whether the collapse box minimises into the Control Strip (modern
+    /// minimise): chosen in Appearance, and only with the strip showing its
+    /// open windows.
+    fn minimize_to_strip(&self) -> bool {
+        let s = &self.settings;
+        s.bool_or("minimize-to-strip", false) && s.bool_or("control-strip-apps", false) && s.bool_or("control-strip", true)
+    }
+
+    /// Minimise one window into the Control Strip.
+    fn minimize(&mut self, w: Window) {
+        let Some(c) = self.clients.get_mut(&w) else { return };
+        if c.minimized || !matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) || c.fullscreen {
+            return;
+        }
+        c.minimized = true;
+        if c.frame != 0 {
+            let _ = self.x.conn.unmap_window(c.frame);
+        } else {
+            c.ignore_unmaps += 1;
+            let _ = self.x.conn.unmap_window(w);
+        }
+        sound::ui(sound::Ui::WindowCollapse);
+        self.set_wm_state(w, 3);
+        self.update_net_state(w);
+        if self.focused == Some(w) {
+            self.focused = None;
+            self.focus_fallback(None, None);
+        }
+        self.x.flush();
+    }
+
+    fn unminimize(&mut self, w: Window) {
+        let Some(c) = self.clients.get_mut(&w) else { return };
+        if !c.minimized {
+            return;
+        }
+        c.minimized = false;
+        if c.frame != 0 {
+            let _ = self.x.conn.map_window(c.frame);
+        } else {
+            let _ = self.x.conn.map_window(w);
+        }
+        sound::ui(sound::Ui::WindowExpand);
+        self.set_wm_state(w, 1);
+        self.update_net_state(w);
+        self.x.flush();
+    }
+
+    /// Where a window dragged to (rx, ry) snaps: the left or right half of
+    /// the display at a side edge, all of it at the top edge.
+    fn snap_target(&self, w: Window, rx: i32, ry: i32) -> Option<Rect> {
+        if !self.settings.bool_or("window-snapping", true) {
+            return None;
+        }
+        let c = self.clients.get(&w)?;
+        if !c.decorated || c.fullscreen || !matches!(c.ty, Ty::Normal) || c.max.0 < 200 * self.s {
+            return None;
+        }
+        let mon = self.monitor_at(rx, ry);
+        let wa = self.workarea();
+        let area = mon.intersect(&wa);
+        let area = if area.is_empty() { mon } else { area };
+        let edge = 2 * self.s;
+        if rx <= mon.x + edge - 1 {
+            Some(Rect::new(area.x, area.y, area.w / 2, area.h))
+        } else if rx >= mon.right() - edge {
+            Some(Rect::new(area.x + area.w / 2, area.y, area.w - area.w / 2, area.h))
+        } else if ry <= mon.y + edge - 1 {
+            Some(area)
+        } else {
+            None
+        }
+    }
+
+    /// Show (or hide, None) the snap outline: a gray band, in a window of its own above everything (so a
+    /// live drag can move windows under it).
+    fn show_snap(&mut self, r: Option<Rect>) {
+        let Some(r) = r else {
+            if self.snap_win != 0 {
+                let _ = self.x.conn.unmap_window(self.snap_win);
+            }
+            return;
+        };
+        if self.snap_win == 0 {
+            let Ok(id) = self.x.conn.generate_id() else { return };
+            let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0x0088_8888).border_pixel(0);
+            if self.x.conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, self.x.root, 0, 0, 1, 1, 0, WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &aux).is_err() {
+                return;
+            }
+            self.snap_win = id;
+        }
+        let id = self.snap_win;
+        let t = 4 * self.s;
+        let _ = self.x.conn.configure_window(id, &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w.max(1) as u32).height(r.h.max(1) as u32).stack_mode(StackMode::ABOVE));
+        // Just the band: four sides, `t` thick.
+        let (w, h) = (r.w as i16, r.h as i16);
+        let band = |x: i16, y: i16, bw: i16, bh: i16| Rectangle { x, y, width: bw.max(0) as u16, height: bh.max(0) as u16 };
+        let t16 = t as i16;
+        let rects = [band(0, 0, w, t16), band(0, h - t16, w, t16), band(0, t16, t16, h - 2 * t16), band(w - t16, t16, t16, h - 2 * t16)];
+        let _ = self.x.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, id, 0, 0, &rects);
+        let _ = self.x.conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[]);
+        let _ = self.x.conn.map_window(id);
+        self.x.flush();
+    }
+
+    /// Fill `r` (frame rectangle) with the window; the zoom box puts it back.
+    fn snap_to(&mut self, w: Window, r: Rect) {
+        let Some(c) = self.clients.get(&w) else { return };
+        let (l, rr, t, b) = self.margins(c);
+        let c = self.clients.get_mut(&w).unwrap();
+        if c.zoom_restore.is_none() {
+            c.zoom_restore = Some((c.x, c.y, c.w, c.h));
+        }
+        c.collapsed = false;
+        c.x = r.x;
+        c.y = r.y;
+        c.w = (r.w - l - rr).min(c.max.0).max(c.min.0);
+        c.h = (r.h - t - b).min(c.max.1).max(c.min.1);
+        sound::ui(sound::Ui::ZoomOut);
+        self.apply_geometry(w);
+        self.update_net_state(w);
+        self.send_configure(w);
     }
 
     fn hide_class(&mut self, class: &str) {
@@ -1248,7 +1383,7 @@ impl Wm {
 
     fn start_move(&mut self, w: Window, rx: i32, ry: i32) {
         let Some(c) = self.clients.get(&w) else { return };
-        self.drag = Drag::Move { win: w, dx: rx - c.x, dy: ry - c.y, start: (rx, ry), moved: false, outline: None };
+        self.drag = Drag::Move { win: w, dx: rx - c.x, dy: ry - c.y, start: (rx, ry), moved: false, outline: None, snap: None };
         self.grab_pointer();
     }
 
@@ -1351,9 +1486,9 @@ impl Wm {
         let live = self.settings.live_drag();
         let wa = self.workarea();
         match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::Move { win, dx, dy, start, mut moved, mut outline } => {
+            Drag::Move { win, dx, dy, start, mut moved, mut outline, mut snap } => {
                 if !moved && (rx - start.0).abs() < 3 && (ry - start.1).abs() < 3 {
-                    self.drag = Drag::Move { win, dx, dy, start, moved, outline };
+                    self.drag = Drag::Move { win, dx, dy, start, moved, outline, snap };
                     return;
                 }
                 moved = true;
@@ -1379,7 +1514,13 @@ impl Wm {
                     self.xor_outline(r);
                     outline = Some(r);
                 }
-                self.drag = Drag::Move { win, dx, dy, start, moved, outline };
+                // Snapping: an outline of the half the window will fill.
+                let want = self.snap_target(win, rx, ry);
+                if want != snap {
+                    self.show_snap(want);
+                    snap = want;
+                }
+                self.drag = Drag::Move { win, dx, dy, start, moved, outline, snap };
             }
             Drag::Resize { win, ox, oy, w0, h0, left, mut outline } => {
                 let Some(c) = self.clients.get(&win) else { return };
@@ -1428,9 +1569,16 @@ impl Wm {
         let (rx, ry) = (e.root_x as i32, e.root_y as i32);
         let s = self.s;
         match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::Move { win, dx, dy, outline, moved, .. } => {
+            Drag::Move { win, dx, dy, outline, moved, snap, .. } => {
                 if let Some(o) = outline {
                     self.xor_outline(o);
+                }
+                if let Some(o) = snap {
+                    self.show_snap(None);
+                    self.snap_to(win, o);
+                    let _ = self.x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    self.x.flush();
+                    return;
                 }
                 if moved && !self.settings.live_drag() {
                     let wa = self.workarea();
@@ -1477,6 +1625,7 @@ impl Wm {
                             self.close(win)
                         }
                         Part::Zoom => self.toggle_zoom(win),
+                        Part::Collapse if self.minimize_to_strip() => self.minimize(win),
                         Part::Collapse => self.toggle_collapse(win),
                         _ => {}
                     }
@@ -1571,7 +1720,7 @@ impl Wm {
                 } else if prop == a._NET_WM_STATE_BELOW {
                     c.below
                 } else if prop == a._NET_WM_STATE_HIDDEN {
-                    c.hidden
+                    c.hidden || c.minimized
                 } else {
                     continue;
                 };
@@ -1600,6 +1749,12 @@ impl Wm {
                     c.below = want;
                     c.above &= !want;
                     self.restack();
+                } else if prop == a._NET_WM_STATE_HIDDEN && (self.clients[&w].minimized || (want && self.minimize_to_strip())) {
+                    if want {
+                        self.minimize(w);
+                    } else {
+                        self.unminimize(w);
+                    }
                 } else if prop == a._NET_WM_STATE_HIDDEN {
                     let class = self.clients[&w].class.clone();
                     if want {
@@ -1611,8 +1766,11 @@ impl Wm {
             }
             self.update_net_state(w);
         } else if e.type_ == a.WM_CHANGE_STATE && d[0] == 3 {
-            // Iconify: Mac OS had no minimise; collapse the window instead.
-            if self.clients.get(&w).map(|c| !c.collapsed && c.decorated).unwrap_or(false) {
+            // Iconify: into the Control Strip when chosen; otherwise (Mac OS
+            // had no minimise) collapse the window.
+            if self.minimize_to_strip() {
+                self.minimize(w);
+            } else if self.clients.get(&w).map(|c| !c.collapsed && c.decorated).unwrap_or(false) {
                 self.toggle_collapse(w);
             }
         } else if e.type_ == a._NET_WM_MOVERESIZE {
@@ -1660,6 +1818,8 @@ impl Wm {
                         self.close(w);
                     }
                 }
+                // Minimise one window into the Control Strip (its menu there).
+                5 => self.minimize(d[1]),
                 97 => self.redraw_frames(),
                 98 => self.restart_in_place(),
                 99 => std::process::exit(0),
@@ -1846,7 +2006,9 @@ impl Wm {
             match ev {
                 Event::MapRequest(e) => {
                     if let Some(c) = self.clients.get(&e.window) {
-                        if c.hidden {
+                        if c.minimized {
+                            self.unminimize(e.window);
+                        } else if c.hidden {
                             let class = c.class.clone();
                             self.show_class(&class);
                         } else {

@@ -33,6 +33,8 @@ struct Note {
     /// None: stays until dismissed.
     timeout: Option<Duration>,
     resident: bool,
+    /// Urgent: shows even with Do Not Disturb on.
+    critical: bool,
 }
 
 enum Cmd {
@@ -161,7 +163,7 @@ impl Server {
             t => Some(Duration::from_millis(t.max(1500) as u64)),
         };
         let actions = actions.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect();
-        let note = Note { id, app: app_name.to_string(), summary: strip_markup(summary), body: strip_markup(body), icon: icon.map(fit), actions, timeout, resident };
+        let note = Note { id, app: app_name.to_string(), summary: strip_markup(summary), body: strip_markup(body), icon: icon.map(fit), actions, timeout, resident, critical };
         self.sh.cmds.lock().unwrap().push(Cmd::Show(note));
         self.sh.waker.wake();
         id
@@ -212,6 +214,54 @@ struct Notifyd {
     shown: Vec<Shown>,
     /// The volume/brightness display: window, what it shows, when it goes.
     osd: Option<(WinId, crate::osd::Level, Instant)>,
+    /// Do Not Disturb as last seen, and how many were held while it's on.
+    dnd: bool,
+    held: u32,
+}
+
+/// The notification log Notification Center shows: one line per
+/// notification, tab separated: time, application, summary, body, held.
+pub fn log_path() -> std::path::PathBuf {
+    platinum::theme::data_dir().join("notifications.log")
+}
+
+/// One line of the log.
+pub struct Logged {
+    pub time: i64,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub held: bool,
+}
+
+pub fn read_log() -> Vec<Logged> {
+    std::fs::read_to_string(log_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() >= 5).then(|| Logged { time: f[0].parse().unwrap_or(0), app: f[1].to_string(), summary: f[2].to_string(), body: f[3].to_string(), held: f[4] == "1" })
+        })
+        .collect()
+}
+
+/// Add a notification to the log (keeping the newest 500).
+fn log_note(note: &Note, held: bool) {
+    use std::io::Write;
+    let clean = |s: &str| s.replace(['\t', '\r'], " ").replace('\n', " / ");
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let line = format!("{t}\t{}\t{}\t{}\t{}\n", clean(&note.app), clean(&note.summary), clean(&note.body), held as u8);
+    let p = log_path();
+    let _ = std::fs::create_dir_all(platinum::theme::data_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = f.write_all(line.as_bytes());
+    }
+    if std::fs::metadata(&p).map(|m| m.len() > 200_000).unwrap_or(false) {
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let keep = lines[lines.len().saturating_sub(500)..].join("\n") + "\n";
+        let _ = std::fs::write(&p, keep);
+    }
 }
 
 /// Wrapped lines of the summary and body for the text column.
@@ -264,6 +314,18 @@ impl Notifyd {
     }
 
     fn show(&mut self, cx: &mut Cx, note: Note) {
+        // Do Not Disturb: into Notification Center only (urgent ones still
+        // show; replacements of one on screen too).
+        let replacing = self.shown.iter().any(|s| s.note.id == note.id);
+        let hold = cx.settings.bool_or("do-not-disturb", false) && !note.critical && !replacing;
+        if !replacing {
+            log_note(&note, hold);
+        }
+        if hold {
+            self.held += 1;
+            let _ = self.conn.emit_signal(None::<&str>, PATH, IFACE, "NotificationClosed", &(note.id, 1u32));
+            return;
+        }
         let h = height(&note);
         if let Some(i) = self.shown.iter().position(|s| s.note.id == note.id) {
             // Replaced: same place in the stack.
@@ -304,6 +366,9 @@ impl Notifyd {
         // the updater that sent it isn't listening any more.
         if key == "logout" && self.shown.iter().any(|s| s.note.id == id && s.note.app == "Software Update") {
             crate::catalog::log_out(&cx.x);
+        }
+        if key == "open-center" {
+            crate::catalog::launch("notifications");
         }
         let resident = self.shown.iter().find(|s| s.note.id == id).map(|s| s.note.resident).unwrap_or(false);
         if !resident {
@@ -351,7 +416,10 @@ pub fn run() {
                     .and_then(|r| if r == zbus::fdo::RequestNameReply::PrimaryOwner { Ok(c) } else { Err(zbus::Error::NameTaken) })
             });
         match conn {
-            Ok(conn) => Notifyd { sh, conn, shown: vec![], osd: None },
+            Ok(conn) => {
+                let dnd = cx.settings.bool_or("do-not-disturb", false);
+                Notifyd { sh, conn, shown: vec![], osd: None, dnd, held: 0 }
+            }
             Err(e) => {
                 // Another notification server is already running.
                 eprintln!("neoos9 notifyd: {e}");
@@ -364,6 +432,46 @@ pub fn run() {
 impl App for Notifyd {
     fn persistent(&self) -> bool {
         true
+    }
+
+    fn settings_changed(&mut self, cx: &mut Cx) {
+        let dnd = cx.settings.bool_or("do-not-disturb", false);
+        if self.dnd && !dnd && self.held > 0 {
+            // Back from Do Not Disturb: say what was held.
+            let n = self.held;
+            let id = {
+                let mut g = self.sh.next.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            let note = Note {
+                id,
+                app: "Notification Center".into(),
+                summary: if n == 1 { "1 notification arrived while Do Not Disturb was on.".into() } else { format!("{n} notifications arrived while Do Not Disturb was on.") },
+                body: String::new(),
+                icon: platinum::icons::icon("sf-system-logs", 32).map(fit),
+                actions: vec![("open-center".into(), "Show".into())],
+                timeout: Some(Duration::from_millis(DEFAULT_MS * 2)),
+                resident: false,
+                critical: false,
+            };
+            self.held = 0;
+            self.dnd = dnd;
+            // Not logged: it's about the log.
+            let h = height(&note);
+            let (x, mut y) = Self::top(cx);
+            for s in &self.shown {
+                y += s.h + GAP;
+            }
+            let win = cx.open_window(WindowSpec::new("Notification", W, h).kind(WinKind::Panel).at(x, y).min(1, 1).fixed());
+            let until = note.timeout.map(|t| Instant::now() + t);
+            self.shown.push(Shown { note, win, h, until });
+            return;
+        }
+        if dnd && !self.dnd {
+            self.held = 0;
+        }
+        self.dnd = dnd;
     }
 
     fn tick(&mut self, cx: &mut Cx) {

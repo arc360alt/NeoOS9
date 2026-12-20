@@ -12,6 +12,7 @@ pub mod launcher;
 pub mod markdown;
 pub mod browser;
 pub mod media;
+pub mod notecenter;
 pub mod notepad;
 pub mod puzzle;
 pub mod quickfind;
@@ -20,6 +21,7 @@ pub mod scribe;
 pub mod sherlock;
 pub mod stickies;
 pub mod terminal;
+pub mod whatsnew;
 
 use neoui::{Cx, Menu, MenuItem, WinId};
 use platinum::Settings;

@@ -1,12 +1,15 @@
 //! NeoOS 9: one program, many parts. `neoos9 <part> [args]`.
 
 mod admin;
+mod airpods;
+mod backup;
 mod bluetooth;
 mod network;
 mod printing;
 mod extensions;
 mod servers;
 mod keyboard;
+mod keychain;
 mod notifyd;
 mod portal;
 mod login;
@@ -16,6 +19,7 @@ mod screenshot;
 mod updater;
 mod apps;
 mod catalog;
+mod clipboard;
 mod fsops;
 mod menubar;
 mod panels;
@@ -70,6 +74,7 @@ fn main() {
         "restart-desktop" => session::restart_desktop(),
         "updater" => updater::run_daemon(),
         "screenshot" => screenshot::run(rest),
+        "screenrec" => screenshot::run_record(rest),
         "scribe" => apps::scribe::run(rest),
         "calculator" => apps::calculator::run(),
         "sherlock" => apps::sherlock::run(rest),
@@ -80,6 +85,10 @@ fn main() {
         "quickfind" => apps::quickfind::run(),
         "quicklook" => apps::quicklook::run(rest),
         "notepad" => apps::notepad::run(),
+        "notifications" => apps::notecenter::run(),
+        "clipboard" => clipboard::run(),
+        "whatsnew" => apps::whatsnew::run(),
+        "backup" => backup::run(),
         "stickies" => apps::stickies::run(),
         "terminal" => apps::terminal::run(rest),
         "media" | "player" => apps::media::run(rest),

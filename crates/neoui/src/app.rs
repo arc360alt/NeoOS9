@@ -176,6 +176,8 @@ pub struct Cx {
     pub(crate) new_dialogs: Vec<(WinId, Box<dyn Dialog>)>,
     pub(crate) sizes: HashMap<WinId, (i32, i32)>,
     pub(crate) clip_win: Window,
+    /// The clipboard holds a password.
+    pub(crate) clip_secret: bool,
     pub(crate) clip_text: Option<String>,
     pub(crate) modal: Option<WinId>,
     pub(crate) timed: Vec<(Instant, WinId)>,
@@ -462,11 +464,29 @@ impl Cx {
     // ---- clipboard --------------------------------------------------------
 
     pub fn set_clipboard(&mut self, text: &str) {
+        self.clip_secret = false;
+        self.take_clipboard(text);
+    }
+
+    /// Copy a password: marked so clipboard managers (NeoOS's clipboard
+    /// history too) don't keep it.
+    pub fn set_secret_clipboard(&mut self, text: &str) {
+        self.clip_secret = true;
+        self.take_clipboard(text);
+    }
+
+    fn take_clipboard(&mut self, text: &str) {
         self.clip_text = Some(text.to_string());
         let a = self.x.atoms.CLIPBOARD;
         let _ = self.x.conn.set_selection_owner(self.clip_win, a, x11rb::CURRENT_TIME);
         let _ = self.x.conn.set_selection_owner(self.clip_win, AtomEnum::PRIMARY.into(), x11rb::CURRENT_TIME);
         self.x.flush();
+    }
+
+    /// Whether this program holds the clipboard now.
+    pub fn owns_clipboard(&self) -> bool {
+        let owner = self.x.conn.get_selection_owner(self.x.atoms.CLIPBOARD).ok().and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0);
+        owner == self.clip_win && self.clip_win != 0
     }
 
     pub fn clipboard(&mut self) -> String {
@@ -752,6 +772,7 @@ pub fn run<A: App>(name: &str, class: &str, icon: Option<Image>, init: impl FnOn
         new_dialogs: vec![],
         sizes: HashMap::new(),
         clip_win,
+        clip_secret: false,
         clip_text: None,
         modal: None,
         timed: vec![],
@@ -1233,10 +1254,19 @@ impl<A: App> Runtime<A> {
             prop = e.target;
         }
         let text = self.cx.clip_text.clone();
+        // A password: say so (the KDE convention clipboard managers follow).
+        let hint = if self.cx.clip_secret { x.conn.intern_atom(false, b"x-kde-passwordManagerHint").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0) } else { 0 };
         let ok = match text {
-            Some(t) if e.target == a.TARGETS => {
-                let _ = x.conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &[a.TARGETS, a.UTF8_STRING, AtomEnum::STRING.into(), a.TEXT]);
-                let _ = t;
+            Some(_) if e.target == a.TARGETS => {
+                let mut t = vec![a.TARGETS, a.UTF8_STRING, AtomEnum::STRING.into(), a.TEXT];
+                if hint != 0 {
+                    t.push(hint);
+                }
+                let _ = x.conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &t);
+                true
+            }
+            Some(_) if hint != 0 && e.target == hint => {
+                let _ = x.conn.change_property8(PropMode::REPLACE, e.requestor, prop, a.UTF8_STRING, b"secret");
                 true
             }
             Some(t) if e.target == a.UTF8_STRING || e.target == a.TEXT || e.target == u32::from(AtomEnum::STRING) => {

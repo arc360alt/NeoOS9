@@ -8,7 +8,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-x11rb = { version = "0.13", features = ["shape", "randr", "allow-unsafe-code", "cursor"] }
+x11rb = { version = "0.13", features = ["shape", "randr", "allow-unsafe-code", "cursor", "xfixes"] }
 png = "0.17"
 libc = "0.2"
 

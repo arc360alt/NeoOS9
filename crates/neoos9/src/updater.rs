@@ -20,6 +20,13 @@ pub const REPO: &str = "https://github.com/arc360alt/NeoOS9.git";
 pub const BRANCH: &str = "main";
 /// The commit this program was built from ("" if unknown).
 pub const COMMIT: &str = env!("NEOOS9_COMMIT");
+/// Recent commits this build came with (newest first), for What's New.
+const LOG: &str = env!("NEOOS9_LOG");
+
+/// (commit, message) of the changes in this build, newest first.
+pub fn changes() -> Vec<(String, String)> {
+    LOG.split('\u{1e}').filter_map(|r| r.trim().split_once('\u{1f}')).map(|(h, s)| (h.to_string(), s.to_string())).collect()
+}
 
 fn data() -> PathBuf {
     platinum::theme::data_dir()
@@ -139,12 +146,13 @@ fn build(commit: &str) -> Result<String, String> {
     let src = source_dir();
     if src.join(".git").is_dir() {
         set_state(&[("status", "building"), ("detail", "Downloading the new version…")]);
-        run(Command::new("git").arg("-C").arg(&src).args(["fetch", "--depth", "1", "origin", BRANCH]), "Downloading")?;
+        // Some history, for What's New.
+        run(Command::new("git").arg("-C").arg(&src).args(["fetch", "--depth", "40", "origin", BRANCH]), "Downloading")?;
         run(Command::new("git").arg("-C").arg(&src).args(["reset", "--hard", "FETCH_HEAD"]), "Unpacking")?;
     } else {
         set_state(&[("status", "building"), ("detail", "Downloading NeoOS…")]);
         let _ = std::fs::remove_dir_all(&src);
-        run(Command::new("git").args(["clone", "--depth", "1", "-b", BRANCH, REPO]).arg(&src), "Downloading")?;
+        run(Command::new("git").args(["clone", "--depth", "40", "-b", BRANCH, REPO]).arg(&src), "Downloading")?;
     }
     let msg = Command::new("git").arg("-C").arg(&src).args(["log", "-1", "--format=%s"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let cargo = cargo().ok_or("Rust (cargo) is needed to build updates: https://rustup.rs")?;
@@ -596,18 +604,45 @@ pub fn run_daemon() {
     std::thread::sleep(Duration::from_secs(20));
     if let Ok(exe) = neoui::xdg::current_exe() {
         update_boot_screen(&exe, false);
+        // Updated since last time: say what's new (once per version).
+        let seen = state().get("seen").cloned().unwrap_or_default();
+        if !COMMIT.is_empty() && seen != COMMIT {
+            set_state(&[("seen-before", &seen), ("seen", COMMIT)]);
+            if !seen.is_empty() && platinum::Settings::load().bool_or("whats-new", true) {
+                let _ = neoui::xdg::spawn(&[exe.to_string_lossy().to_string(), "whatsnew".into()], None);
+            }
+        }
     }
     std::thread::sleep(Duration::from_secs(70));
     loop {
         let s = platinum::Settings::load();
-        if s.bool_or("auto-update", true) {
+        if s.bool_or("auto-update", true) && (!s.bool_or("update-at-night", false) || night_now()) {
             if let Ok(Outcome::Updated(_, m)) = check_and_update(false) {
                 notify_ready(&m);
             }
         }
+        // Daily backups, when their disk is there.
+        if crate::backup::daily_due() {
+            crate::catalog::launch("backup");
+        }
         let mins = s.int_or("update-check-min", 30).clamp(5, 24 * 60) as u64;
         std::thread::sleep(Duration::from_secs(mins * 60));
     }
+}
+
+/// Between 1 and 5 in the morning, when night-time updates run.
+pub fn night_now() -> bool {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    (1..5).contains(&tm.tm_hour)
+}
+
+/// The commit the user had before this one (for What's New).
+pub fn previous_commit() -> String {
+    state().get("seen-before").cloned().unwrap_or_default()
 }
 
 pub fn short(c: &str) -> String {

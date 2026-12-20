@@ -24,12 +24,14 @@ enum Kind {
     Network,
     MenuOptions,
     ControlStrip,
+    Backup,
+    Keychain,
     DefaultApps,
     SoftwareUpdate,
 }
 
 const KINDS: &[(&str, Kind, i32, i32)] = &[
-    ("appearance", Kind::Appearance, 480, 380),
+    ("appearance", Kind::Appearance, 480, 424),
     ("datetime", Kind::DateTime, 420, 330),
     ("general", Kind::General, 440, 434),
     ("keyboard", Kind::Keyboard, 380, 330),
@@ -40,9 +42,11 @@ const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("startup", Kind::Startup, 460, 380),
     ("network", Kind::Network, 460, 320),
     ("menu", Kind::MenuOptions, 420, 340),
-    ("controlstrip", Kind::ControlStrip, 420, 396),
+    ("controlstrip", Kind::ControlStrip, 420, 500),
     ("defaultapps", Kind::DefaultApps, 460, 484),
-    ("softwareupdate", Kind::SoftwareUpdate, 440, 300),
+    ("softwareupdate", Kind::SoftwareUpdate, 440, 372),
+    ("backup", Kind::Backup, 440, 320),
+    ("keychain", Kind::Keychain, 460, 420),
 ];
 
 pub(crate) struct XrandrOutput {
@@ -103,6 +107,7 @@ pub struct Panel {
     role_opts: Vec<Vec<(String, String)>>,
     /// Terminal fonts: (setting value, label).
     font_opts: Vec<(String, String)>,
+    keychain: crate::keychain::Panel,
 }
 
 pub fn run(args: Vec<String>) {
@@ -163,6 +168,7 @@ pub fn run(args: Vec<String>) {
             download: None,
             role_opts: vec![],
             font_opts: vec![],
+            keychain: Default::default(),
         };
         p.load(cx);
         p
@@ -661,8 +667,10 @@ impl Panel {
                 self.track_ui(ui, px + 196, py, tw);
             }
             _ => {
-                let opts: [(&str, &str, bool); 10] = [
+                let opts: [(&str, &str, bool); 12] = [
                     ("collapse-double-click", "Double-click title bar to collapse windows", true),
+                    ("window-snapping", "Snap windows to half the screen at its edges", true),
+                    ("minimize-to-strip", "Minimize windows into the Control Strip", false),
                     ("smart-scrolling", "Smart scrolling (proportional scroll boxes)", true),
                     ("live-drag", "Show window contents while dragging", true),
                     ("zoom-rects", "Zoom windows open from their icons", true),
@@ -681,7 +689,13 @@ impl Panel {
                     } else {
                         s.bool_or(k, *def)
                     };
-                    if ui.checkbox(px, py + 6 + i as i32 * 22, label, &mut v) {
+                    // Minimising into the strip needs the strip to show
+                    // open windows (Control Strip settings).
+                    let enabled = *k != "minimize-to-strip" || (s.bool_or("control-strip-apps", false) && s.bool_or("control-strip", true));
+                    if !enabled {
+                        v = false;
+                    }
+                    if ui.checkbox_ex(px, py + 6 + i as i32 * 22, label, &mut v, enabled) {
                         let k = k.to_string();
                         if k == "::spring" {
                             change_settings(ui.cx, |s| s.set("spring-delay", if v { "900" } else { "0" }));
@@ -693,7 +707,7 @@ impl Panel {
                         }
                     }
                 }
-                let y = py + 6 + 10 * 22 + 6;
+                let y = py + 6 + opts.len() as i32 * 22 + 6;
                 ui.label(px, y + 14, "Interface size:");
                 let steps = platinum::scale::STEPS;
                 let cur = s.scale();
@@ -1226,6 +1240,17 @@ impl Panel {
         if ui.checkbox(16, 246, "Check for updates and build them automatically", &mut auto) {
             change_settings(ui.cx, |s| s.set_bool("auto-update", auto));
         }
+        let mut night = s.bool_or("update-at-night", false);
+        if ui.checkbox_ex(36, 268, "Only at night (between 1 and 5 AM)", &mut night, auto) {
+            change_settings(ui.cx, |s| s.set_bool("update-at-night", night));
+        }
+        let mut news = s.bool_or("whats-new", true);
+        if ui.checkbox(16, 290, "Show what's new after an update", &mut news) {
+            change_settings(ui.cx, |s| s.set_bool("whats-new", news));
+        }
+        if ui.button(Rect::new(16, ui.h - 58, 110, 20), "What's New…") {
+            let _ = xdg::spawn(&crate::catalog::argv("whatsnew"), None);
+        }
         if ui.button_ex(Rect::new(w - 126, ui.h - 32, 110, 20), "Update Now", true, !busy) {
             let _ = xdg::spawn(&crate::catalog::argv("update"), None);
             ui.frame_in(300);
@@ -1321,7 +1346,7 @@ impl Panel {
         let w = ui.w;
         let s = ui.cx.settings.clone();
         let shown = s.bool_or("control-strip", true);
-        ui.group(Rect::new(12, 12, w - 24, 156), "Control Strip");
+        ui.group(Rect::new(12, 12, w - 24, 184), "Control Strip");
         let mut sel = if shown { 0 } else { 1 };
         if ui.radio_group(26, 32, 22, &["Show Control Strip", "Hide Control Strip"], &mut sel) {
             change_settings(ui.cx, |s| s.set_bool("control-strip", sel == 0));
@@ -1348,8 +1373,13 @@ impl Panel {
         ui.small(26, 124, "Click the strip's tab to tuck it away; drag the tab to move");
         ui.small(26, 137, "it up, down or to the other side. A hidden strip comes back");
         ui.small(26, 150, "when the pointer touches the screen's edge beside it.");
-        let y = 52;
-        ui.group(Rect::new(12, 128 + y, w - 24, 112), "Modules");
+        let mut apps = s.bool_or("control-strip-apps", false);
+        if ui.checkbox_ex(26, 162, "Show open windows in the strip", &mut apps, shown) {
+            change_settings(ui.cx, |s| s.set_bool("control-strip-apps", apps));
+        }
+        let y = 80;
+        let rows = (crate::strip::ALL.len() as i32 + 1) / 2;
+        ui.group(Rect::new(12, 128 + y, w - 24, 16 + rows * 24), "Modules");
         let off: Vec<String> = s.str_or("control-strip-off", "").split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         for (i, (m, id, label)) in crate::strip::ALL.iter().enumerate() {
             let (col, row) = (i as i32 % 2, i as i32 / 2);
@@ -1365,6 +1395,7 @@ impl Panel {
                 change_settings(ui.cx, |s| s.set("control-strip-off", &joined));
             }
         }
+        let y = y + rows * 24 - 96;
         ui.group(Rect::new(12, 252 + y, w - 24, 80), "System Tray");
         ui.small(26, 274 + y, "Status icons from your applications appear in:");
         let mut loc = if s.str_or("tray-location", "auto") == "menubar" || !shown { 1 } else { 0 };
@@ -1512,6 +1543,8 @@ impl App for Panel {
             Kind::Network => self.network(ui),
             Kind::MenuOptions => self.menu_options(ui),
             Kind::ControlStrip => self.control_strip(ui),
+            Kind::Backup => crate::backup::panel(ui),
+            Kind::Keychain => self.keychain.ui(ui),
             Kind::DefaultApps => self.default_apps(ui),
             Kind::SoftwareUpdate => self.software_update(ui),
         }
@@ -1561,6 +1594,10 @@ impl App for Panel {
             "screenshot-folder" => {
                 let v = p.display().to_string();
                 change_settings(cx, |s| s.set("screenshot-folder", &v));
+            }
+            "backup-dest" => {
+                let v = p.display().to_string();
+                change_settings(cx, |s| s.set("backup-dest", &v));
             }
             "menuitem" => {
                 let dir = crate::menubar::menu_items_dir();

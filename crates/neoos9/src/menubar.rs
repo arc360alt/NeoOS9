@@ -54,7 +54,14 @@ struct MenuBar {
     kbd: String,
     /// The torn-off Application Switcher palette.
     switcher: Option<WinId>,
+    /// Icons and titles of open windows for the Control Strip, by window.
+    win_cache: std::collections::HashMap<u32, (Option<Image>, String)>,
+    /// Woken by the AirPods watcher.
+    pods_waker: neoui::x::Waker,
 }
+
+/// Set by the AirPods watcher when something about them changed.
+static PODS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An SNI icon at `size` pixels.
 fn sni_icon(it: &crate::sni::Item, size: i32) -> Option<Image> {
@@ -104,7 +111,15 @@ pub fn run() {
             clock_due: Instant::now(),
             kbd: if crate::keyboard::enabled(&cx.settings) { crate::keyboard::current() } else { String::new() },
             switcher: None,
+            win_cache: Default::default(),
+            pods_waker: cx.app_waker(),
         };
+        crate::clipboard::watch();
+        let pw = mb.pods_waker.clone();
+        crate::airpods::start(move || {
+            PODS_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+            pw.wake();
+        });
         mb.tray = Tray::start(&cx.x, win, bar.icon * cx.scale, BAR_PIXEL);
         // DBus tray items: the worker pokes us through X when they change.
         let atom = cx.x.conn.intern_atom(false, b"_NEOOS9_TRAY_CHANGED").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
@@ -293,8 +308,79 @@ impl MenuBar {
         }
     }
 
+    /// Open windows for the Control Strip's windows section (empty when
+    /// that's turned off).
+    fn strip_windows(&mut self, cx: &Cx) -> Vec<strip::StripWin> {
+        if !cx.settings.bool_or("control-strip-apps", false) {
+            return vec![];
+        }
+        let x = &cx.x;
+        let a = x.atoms;
+        let ours = cx.windows();
+        let mut v = vec![];
+        let list = x.get_prop_u32s(x.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW);
+        self.win_cache.retain(|w, _| list.contains(w));
+        for w in list {
+            if ours.contains(&w) {
+                continue;
+            }
+            // Ordinary windows and desk accessories (utility windows of
+            // their own), not dialogs, palettes, docks or the desktop.
+            let types = x.get_prop_u32s(w, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
+            let ok = |t: &u32| *t == a._NET_WM_WINDOW_TYPE_NORMAL || *t == a._NET_WM_WINDOW_TYPE_UTILITY;
+            if !types.is_empty() && !types.iter().any(ok) {
+                continue;
+            }
+            if x.get_window_prop(w, a.WM_TRANSIENT_FOR).unwrap_or(0) != 0 {
+                continue;
+            }
+            let state = x.get_prop_u32s(w, a._NET_WM_STATE, AtomEnum::ATOM);
+            if state.contains(&a._NET_WM_STATE_SKIP_TASKBAR) {
+                continue;
+            }
+            let apps = &self.apps;
+            let (icon, title) = self.win_cache.entry(w).or_insert_with(|| (catalog::app_info(x, w, apps).icon, x.window_title(w))).clone();
+            v.push(strip::StripWin { win: w, icon, title, minimized: state.contains(&a._NET_WM_STATE_HIDDEN), active: w == self.active });
+            if v.len() >= strip::MAX_WINS {
+                break;
+            }
+        }
+        v
+    }
+
+    /// A click on a window in the Control Strip: bring it back or to the
+    /// front; clicking the frontmost one minimises it.
+    fn strip_window_command(&mut self, cx: &mut Cx, id: &str) -> bool {
+        let x = &cx.x;
+        let a = x.atoms;
+        let num = |p: &str| id.strip_prefix(p).and_then(|n| n.parse::<u32>().ok());
+        if let Some(w) = num("cs.win:") {
+            let st = x.get_prop_u32s(w, a._NET_WM_STATE, AtomEnum::ATOM);
+            let minimized = st.contains(&a._NET_WM_STATE_HIDDEN);
+            if w == self.active && !minimized {
+                x.wm_request(x.root, a._NEOOS9_WM_CMD, [5, w, 0, 0, 0]);
+            } else {
+                x.wm_request(w, a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+            }
+        } else if let Some(w) = num("cs.winfront:") {
+            x.wm_request(w, a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+        } else if let Some(w) = num("cs.winmin:") {
+            x.wm_request(x.root, a._NEOOS9_WM_CMD, [5, w, 0, 0, 0]);
+        } else if let Some(w) = num("cs.winclose:") {
+            x.wm_request(w, a._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]);
+        } else {
+            return false;
+        }
+        x.flush();
+        true
+    }
+
     fn strip_ui(&mut self, ui: &mut Ui) {
         let Some(win) = self.strip.as_ref().map(|s| s.win) else { return };
+        let wins = self.strip_windows(ui.cx);
+        if let Some(st) = &mut self.strip {
+            st.windows = wins;
+        }
         let n = self.tray_count(win);
         let Some(st) = &mut self.strip else { return };
         let size = st.d.icon;
@@ -324,7 +410,10 @@ impl MenuBar {
                 crate::apps::change_settings(ui.cx, |s| s.set("control-strip-side", if right { "left" } else { "right" }));
             }
             _ => {
-                if !strip::command(ui.cx, &id) {
+                if self.strip_window_command(ui.cx, &id) {
+                    // The window manager answers in a moment.
+                    ui.frame_in(150);
+                } else if !strip::command(ui.cx, &id) {
                     self.choose(ui.cx, 0, 2, &[], &id, &[]);
                 }
             }
@@ -540,7 +629,7 @@ impl MenuBar {
         for m in self.app_menus() {
             let iw = f.ink_width(&m.title).max(4);
             let x1 = ink + iw - 1 + pad;
-            if x1 > clock_r.x - pad - self.kbd_w(cx) {
+            if x1 > clock_r.x - pad - self.kbd_w(cx) - self.pods_w(cx) {
                 break;
             }
             titles.push(Title { x0: ink - pad, x1, ink_x: ink, label: m.title.clone(), icon: None });
@@ -553,6 +642,25 @@ impl MenuBar {
 
     fn kbd_w(&self, cx: &Cx) -> i32 {
         if crate::keyboard::enabled(&cx.settings) { crate::keyboard::FLAG_W + 14 } else { 0 }
+    }
+
+    /// The AirPods icon's width in the bar: shown while AirPods are
+    /// connected, unless the Control Strip shows them.
+    fn pods_w(&self, cx: &Cx) -> i32 {
+        if crate::airpods::current().is_some() && !(crate::strip::airpods_in_strip(&cx.settings) && self.strip.is_some()) {
+            16 + 12
+        } else {
+            0
+        }
+    }
+
+    /// The AirPods icon's place, left of the Keyboard menu.
+    fn pods_rect(&self, cx: &Cx) -> Option<Rect> {
+        let pw = self.pods_w(cx);
+        (pw > 0).then(|| {
+            let (_, clock_r, _) = self.layout(cx);
+            Rect::new(clock_r.x - self.kbd_w(cx) - pw, 0, pw, self.bar.h)
+        })
     }
 
     /// The Keyboard menu's place, left of the clock.
@@ -651,6 +759,14 @@ impl MenuBar {
             if let Some(img) = sni_icon(it, b.icon) {
                 c.image(&img, x, y);
             }
+        }
+        if let Some(pr) = self.pods_rect(cx) {
+            let mut small = Canvas::new(16, 16);
+            small.fill(Rect::new(0, 0, 16, 16), BAR_PIXEL | 0xFF00_0000);
+            crate::airpods::draw_icon(&mut small, 0, 0);
+            let img = small.snapshot(Rect::new(0, 0, 16, 16));
+            let img = if b.icon == 16 { img } else { img.resized(b.icon, b.icon) };
+            c.image(&img, pr.x + 6, (b.h - b.icon) / 2);
         }
         if let Some(kr) = self.kbd_rect(cx) {
             if !self.kbd.is_empty() {
@@ -891,7 +1007,20 @@ impl App for MenuBar {
             if my < self.bar.h {
                 let (titles, clock_r, app_r) = self.layout(ui.cx);
                 let kbd = self.kbd_rect(ui.cx);
-                if let Some(kr) = kbd.filter(|k| k.contains(mx, my)) {
+                if let Some(pr) = self.pods_rect(ui.cx).filter(|p| p.contains(mx, my)) {
+                    ui.cancel_press();
+                    let items = crate::airpods::menu();
+                    let (rx, _) = ui.to_root(pr.x, 0);
+                    let ry = self.bar.h * ui.cx.scale;
+                    if let Some(id) = ui.popup_menu_at(&items, rx, ry) {
+                        if !crate::airpods::command(&id) {
+                            if let Some(b) = id.strip_prefix("mb.builtin:") {
+                                catalog::launch(b);
+                            }
+                        }
+                    }
+                    ui.changed();
+                } else if let Some(kr) = kbd.filter(|k| k.contains(mx, my)) {
                     ui.cancel_press();
                     let items = crate::keyboard::menu_items(&ui.cx.settings);
                     let (rx, _) = ui.to_root(kr.x, 0);
@@ -931,6 +1060,11 @@ impl App for MenuBar {
     }
 
     fn tick(&mut self, cx: &mut Cx) {
+        self.pods_waker.clear();
+        if PODS_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            // AirPods came, went or changed: the strip module and the bar.
+            self.apply_strip(cx);
+        }
         let now = Instant::now();
         if now >= self.clock_due {
             cx.redraw(self.win);
@@ -986,7 +1120,16 @@ impl App for MenuBar {
                 if e.window == cx.x.root {
                     if e.atom == a._NET_ACTIVE_WINDOW {
                         self.refresh_active(cx);
+                        if let Some(st) = &self.strip {
+                            cx.redraw(st.win);
+                        }
                         return true;
+                    }
+                    if e.atom == a._NET_CLIENT_LIST {
+                        if let Some(st) = &self.strip {
+                            cx.redraw(st.win);
+                        }
+                        return false;
                     }
                 } else if e.window == self.active && (e.atom == a._NEOOS9_MENUS || e.atom == a._NET_WM_NAME || e.atom == a._NEOOS9_APP_NAME) {
                     self.refresh_active(cx);

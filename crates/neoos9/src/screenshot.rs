@@ -42,16 +42,20 @@ pub fn default_folder() -> PathBuf {
 }
 
 fn file_name(dir: &std::path::Path) -> PathBuf {
+    file_name_as(dir, "Screenshot", "png")
+}
+
+fn file_name_as(dir: &std::path::Path, what: &str, ext: &str) -> PathBuf {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::localtime_r(&t, &mut tm);
     }
-    let base = format!("Screenshot {}-{:02}-{:02} at {:02}.{:02}.{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    let mut p = dir.join(format!("{base}.png"));
+    let base = format!("{what} {}-{:02}-{:02} at {:02}.{:02}.{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    let mut p = dir.join(format!("{base}.{ext}"));
     let mut n = 2;
     while p.exists() {
-        p = dir.join(format!("{base} ({n}).png"));
+        p = dir.join(format!("{base} ({n}).{ext}"));
         n += 1;
     }
     p
@@ -243,6 +247,10 @@ fn encode(c: &RustConnection, pix: Pixmap, r: Rect) -> Option<Vec<u8>> {
 /// Tell the user (through the notification server); clicking the
 /// notification opens the picture, "Show in Folder" opens its folder.
 fn notify(path: &std::path::Path, copied: bool, open: Arc<AtomicBool>) {
+    notify_as(path, "Screenshot Taken", copied, open)
+}
+
+fn notify_as(path: &std::path::Path, title: &str, copied: bool, open: Arc<AtomicBool>) {
     let Ok(conn) = zbus::blocking::Connection::session() else {
         open.store(false, Ordering::Release);
         return;
@@ -260,7 +268,7 @@ fn notify(path: &std::path::Path, copied: bool, open: Arc<AtomicBool>) {
     hints.insert("image-path", zbus::zvariant::Value::from(p.as_str()));
     hints.insert("desktop-entry", zbus::zvariant::Value::from("neoos9-screenshot"));
     let actions = vec!["default", "Open", "folder", "Show in Folder"];
-    let r = conn.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify", &("Screenshot", 0u32, "", "Screenshot Taken", body.as_str(), actions, hints, -1i32));
+    let r = conn.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify", &("Screenshot", 0u32, "", title, body.as_str(), actions, hints, -1i32));
     let Some(id) = r.ok().and_then(|m| m.body().deserialize::<u32>().ok()) else {
         open.store(false, Ordering::Release);
         return;
@@ -363,6 +371,123 @@ fn serve_clipboard(c: &RustConnection, root: Window, png: Vec<u8>, note_open: Ar
             }
             _ => {}
         }
+    }
+}
+
+// ---- screen recording ---------------------------------------------------------
+
+/// Where the recorder keeps its process id while recording.
+fn rec_pid_path() -> PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    dir.join("neoos9-screenrec.pid")
+}
+
+fn rec_pid() -> Option<i32> {
+    let pid: i32 = std::fs::read_to_string(rec_pid_path()).ok()?.trim().parse().ok()?;
+    (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+}
+
+/// Whether the screen is being recorded now.
+pub fn recording() -> bool {
+    rec_pid().is_some()
+}
+
+fn rec_error(msg: &str) {
+    eprintln!("neoos9 screenrec: {msg}");
+    if let Ok(conn) = zbus::blocking::Connection::session() {
+        let _ = conn.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify", &("Screen Recording", 0u32, "dialog-error", "Screen Recording Didn't Work", msg, Vec::<&str>::new(), std::collections::HashMap::<&str, zbus::zvariant::Value>::new(), -1i32));
+    }
+}
+
+/// `neoos9 screenrec --full | --area | --stop`: record the whole screen or
+/// a part chosen like a screenshot (with ffmpeg) until stopped from the
+/// Control Strip; the movie goes in the screenshot folder.
+pub fn run_record(args: Vec<String>) {
+    if args.iter().any(|a| a == "--stop") {
+        if let Some(pid) = rec_pid() {
+            // ffmpeg finishes the file properly on an interrupt.
+            unsafe { libc::kill(pid, libc::SIGINT) };
+        }
+        return;
+    }
+    if recording() {
+        return;
+    }
+    let Some(ffmpeg) = neoui::xdg::which("ffmpeg") else {
+        rec_error("Screen recording needs ffmpeg. Install it, then try again.");
+        return;
+    };
+    let Ok((c, n)) = x11rb::connect(None) else {
+        eprintln!("neoos9 screenrec: cannot open the display");
+        std::process::exit(1);
+    };
+    let scr = c.setup().roots[n].clone();
+    let (sw, sh) = (scr.width_in_pixels, scr.height_in_pixels);
+    let r = if args.iter().any(|a| a == "--area") {
+        // Choose the part over a frozen picture of the screen.
+        let pix = c.generate_id().unwrap();
+        let _ = c.create_pixmap(scr.root_depth, pix, scr.root, sw, sh);
+        let gc = c.generate_id().unwrap();
+        let _ = c.create_gc(gc, pix, &CreateGCAux::new().subwindow_mode(SubwindowMode::INCLUDE_INFERIORS).graphics_exposures(0));
+        let _ = c.copy_area(scr.root, pix, gc, 0, 0, 0, 0, sw, sh);
+        let _ = c.sync();
+        let r = select(&c, &scr, pix);
+        let _ = c.free_pixmap(pix);
+        let _ = c.flush();
+        r
+    } else {
+        Some(Rect::new(0, 0, sw as i32, sh as i32))
+    };
+    drop(c);
+    let Some(r) = r else { return };
+    // The encoder wants even sizes.
+    let (w, h) = (r.w & !1, r.h & !1);
+    if w < 16 || h < 16 {
+        return;
+    }
+    let dir = folder();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = file_name_as(&dir, "Screen Recording", "mp4");
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+    let audio = platinum::Settings::load().bool_or("record-audio", false) && neoui::xdg::which("pactl").is_some();
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-loglevel", "error", "-y", "-f", "x11grab", "-draw_mouse", "1", "-framerate", "30"])
+        .args(["-video_size", &format!("{w}x{h}")])
+        .args(["-i", &format!("{display}+{},{}", r.x, r.y)]);
+    if audio {
+        cmd.args(["-f", "pulse", "-i", "default"]);
+    }
+    cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]);
+    if audio {
+        cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+    }
+    cmd.arg(&path).stdin(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            rec_error(&format!("ffmpeg couldn't start: {e}"));
+            return;
+        }
+    };
+    let _ = std::fs::write(rec_pid_path(), child.id().to_string());
+    platinum::theme::play_sound("screenshot");
+    let status = child.wait();
+    let _ = std::fs::remove_file(rec_pid_path());
+    let saved = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+    if !saved {
+        let why = match status {
+            Ok(s) if !s.success() => format!("ffmpeg stopped with an error ({s})."),
+            Err(e) => e.to_string(),
+            _ => "Nothing was recorded.".into(),
+        };
+        rec_error(&why);
+        return;
+    }
+    let open = Arc::new(AtomicBool::new(true));
+    notify_as(&path, "Screen Recording Saved", false, open.clone());
+    // Keep answering the notification's buttons until it's gone.
+    while open.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
 }
 

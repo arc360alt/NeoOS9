@@ -27,7 +27,25 @@ struct Slots {
     left_arrow: Rect,
     right_arrow: Rect,
     tab: Rect,
+    /// The open windows section: its dividing line and a button per window.
+    sep: Option<Rect>,
+    wins: Vec<Rect>,
 }
+
+/// An open window, shown in the strip when "control-strip-apps" is on.
+#[derive(Clone)]
+pub struct StripWin {
+    pub win: u32,
+    pub icon: Option<Image>,
+    pub title: String,
+    pub minimized: bool,
+    pub active: bool,
+}
+
+/// The most windows the strip shows.
+pub const MAX_WINS: usize = 16;
+/// The dividing line's width.
+const SEP_W: i32 = 8;
 
 /// The strip's measurements for its size setting (small, medium, large).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -83,6 +101,9 @@ pub enum Module {
     Battery,
     Energy,
     Session,
+    DoNotDisturb,
+    Record,
+    AirPods,
 }
 
 pub const ALL: &[(Module, &str, &str)] = &[
@@ -94,6 +115,9 @@ pub const ALL: &[(Module, &str, &str)] = &[
     (Module::Battery, "battery", "Battery"),
     (Module::Energy, "energy", "Energy Settings"),
     (Module::Session, "session", "Log Out"),
+    (Module::DoNotDisturb, "dnd", "Do Not Disturb"),
+    (Module::Record, "record", "Screen Recording"),
+    (Module::AirPods, "airpods", "AirPods"),
 ];
 
 impl Module {
@@ -107,7 +131,8 @@ impl Module {
             Module::Network => neoui::xdg::which("nmcli").is_some(),
             Module::Battery => battery().is_some(),
             Module::Monitor => neoui::xdg::which("xrandr").is_some(),
-            Module::Bluetooth => crate::bluetooth::available(),
+            Module::Bluetooth | Module::AirPods => crate::bluetooth::available(),
+            Module::Record => neoui::xdg::which("ffmpeg").is_some(),
             _ => true,
         }
     }
@@ -122,6 +147,9 @@ impl Module {
                 Module::Battery => "ext-power",
                 Module::Energy => "ext-power",
                 Module::Session => "cp-users",
+                Module::Record => "ext-camera",
+                Module::DoNotDisturb => "sf-system-logs",
+                Module::AirPods => "ext-audio",
             },
             if size > 16 { 32 } else { 16 },
         )?;
@@ -132,7 +160,14 @@ impl Module {
 /// Modules switched on in settings (and usable here), in strip order.
 pub fn enabled_modules(s: &platinum::Settings) -> Vec<Module> {
     let off: Vec<&str> = s.str_or("control-strip-off", "").split(',').map(str::trim).collect();
-    ALL.iter().filter(|m| !off.contains(&m.1) && m.0.available()).map(|m| m.0).collect()
+    // AirPods only while some are connected.
+    ALL.iter().filter(|m| !off.contains(&m.1) && m.0.available() && (m.0 != Module::AirPods || crate::airpods::current().is_some())).map(|m| m.0).collect()
+}
+
+/// Whether the AirPods module is switched on (it shows while AirPods are
+/// connected); otherwise they show in the menu bar.
+pub fn airpods_in_strip(s: &platinum::Settings) -> bool {
+    s.bool_or("control-strip", true) && !s.str_or("control-strip-off", "").split(',').any(|o| o.trim() == "airpods")
 }
 
 fn battery() -> Option<(i32, String)> {
@@ -181,6 +216,8 @@ pub struct Strip {
     hide_at: f32,
     hover_at: Option<Instant>,
     cb_down: bool,
+    /// Open windows (set by the menu bar before drawing).
+    pub windows: Vec<StripWin>,
 }
 
 #[allow(non_snake_case)]
@@ -217,6 +254,7 @@ impl Strip {
             hide_at: 0.0,
             hover_at: None,
             cb_down: false,
+            windows: vec![],
         };
         st.send_layer(cx);
         st
@@ -325,7 +363,21 @@ impl Strip {
 
     fn full_width(&self, tray: usize) -> i32 {
         let Dims { mw: MW, tw: TW, tab: TAB, .. } = self.d;
-        1 + CB + 1 + AR + 1 + self.modules.len() as i32 * (MW + 1) + if tray > 0 { tray as i32 * TW + 4 + 1 } else { 0 } + AR + TAB
+        1 + CB + 1 + AR + 1 + self.modules.len() as i32 * (MW + 1) + if tray > 0 { tray as i32 * TW + 4 + 1 } else { 0 } + self.wins_width() + AR + TAB
+    }
+
+    /// A window button's width.
+    fn win_w(&self) -> i32 {
+        self.d.icon + 8
+    }
+
+    /// The open windows section's width (with its dividing line).
+    fn wins_width(&self) -> i32 {
+        if self.windows.is_empty() {
+            0
+        } else {
+            SEP_W + 1 + self.windows.len() as i32 * (self.win_w() + 1)
+        }
     }
 
     fn target_width(&self, tray: usize) -> i32 {
@@ -419,13 +471,23 @@ impl Strip {
             tray_box = Some(r);
             x += r.w + 1;
         }
+        let mut sep = None;
+        let mut wins = vec![];
+        if !self.windows.is_empty() {
+            sep = Some(Rect::new(x, 1, SEP_W, bh));
+            x += SEP_W + 1;
+            for _ in &self.windows {
+                wins.push(Rect::new(x, 1, self.win_w(), bh));
+                x += self.win_w() + 1;
+            }
+        }
         let right_arrow = Rect::new(x, 1, AR, bh);
         x += AR + 1;
         if self.right {
             collapse = Rect::new(x, 1, CB, bh);
         }
         let tab = if self.right { Rect::new(0, 0, TAB, H) } else { Rect::new(full - TAB, 0, TAB, H) };
-        Slots { mods, trays, tray_box, collapse, left_arrow, right_arrow, tab }
+        Slots { mods, trays, tray_box, collapse, left_arrow, right_arrow, tab, sep, wins }
     }
 
     /// How far the pointed tab reaches across on row `y`, from its flat side.
@@ -477,6 +539,9 @@ impl Strip {
         if animating || sliding {
             ui.frame_in(16);
         }
+        if self.modules.contains(&Module::Record) && crate::screenshot::recording() {
+            ui.frame_in(1000);
+        }
         let full = self.full_width(tray);
         // Draw against the window's actual width (it lags while resizing).
         let ox = if self.right { 0 } else { ui.w - full };
@@ -492,14 +557,16 @@ impl Strip {
             let iy = (H - IC) / 2;
             let m = self.modules[k];
             match m {
-                Module::Battery | Module::Sound => {
+                Module::Battery | Module::Sound | Module::DoNotDisturb | Module::AirPods | Module::Record => {
                     // Drawn at 16 pixels, then scaled to the strip's size.
                     let mut small = platinum::Canvas::new(16, 16);
                     small.fill(Rect::new(0, 0, 16, 16), gray(0xC));
-                    if m == Module::Sound {
-                        draw_speaker(&mut small, 0, 0);
-                    } else {
-                        draw_battery(&mut small, 0, 3);
+                    match m {
+                        Module::Sound => draw_speaker(&mut small, 0, 0),
+                        Module::DoNotDisturb => draw_moon(&mut small, 0, 0, ui.cx.settings.bool_or("do-not-disturb", false)),
+                        Module::AirPods => crate::airpods::draw_icon(&mut small, 0, 0),
+                        Module::Record => draw_record(&mut small, 0, 0, crate::screenshot::recording()),
+                        _ => draw_battery(&mut small, 0, 3),
                     }
                     let img = small.snapshot(Rect::new(0, 0, 16, 16));
                     let img = if IC == 16 { img } else { img.resized(IC, IC) };
@@ -519,6 +586,33 @@ impl Strip {
         }
         if let Some(b) = sl.tray_box {
             bevel(c, b.offset(ox, 0), false);
+        }
+        // The open windows, after a dividing line like the menu bar's
+        // (an etched groove and a column of dots).
+        if let Some(r) = sl.sep {
+            let r = r.offset(ox, 0);
+            bevel(c, r, false);
+            let gx = r.x + 2;
+            c.vline(gx, r.y + 3, r.bottom() - 4, gray(8));
+            c.vline(gx + 1, r.y + 3, r.bottom() - 4, WHITE);
+            let mut y = r.y + 4;
+            while y + 1 < r.bottom() - 4 {
+                c.put(gx + 3, y, gray(6));
+                c.put(gx + 4, y + 1, WHITE);
+                y += 3;
+            }
+        }
+        for (k, r) in sl.wins.iter().enumerate() {
+            let r = r.offset(ox, 0);
+            let w = &self.windows[k];
+            bevel(c, r, w.active && !w.minimized);
+            let icon = w.icon.clone().or_else(|| icons::icon("application", 16)).map(|i| if i.w == IC { i } else { i.resized(IC, IC) });
+            if let Some(i) = icon {
+                // Minimised windows show a ghost of their icon.
+                let i = if w.minimized { i.ghosted() } else { i };
+                let d = if w.active && !w.minimized { 1 } else { 0 };
+                c.image(&i, r.x + 4 + d, (H - IC) / 2 + d);
+            }
         }
         let cb = sl.collapse.offset(ox, 0);
         bevel(c, cb, self.cb_down);
@@ -598,7 +692,24 @@ impl Strip {
                 ui.frame_in(1);
             }
         }
-        if ui.right_pressed_in(Rect::new(0, 0, ui.w, H)) {
+        let win_at = |x: i32, y: i32| sl.wins.iter().position(|r| r.offset(ox, 0).contains(x, y));
+        if let Some(k) = (ui.pressed() && self.drag.is_none()).then(|| win_at(mx, my)).flatten() {
+            ui.cancel_press();
+            chosen = Some(format!("cs.win:{}", self.windows[k].win));
+        } else if let Some(k) = ui.right_pressed_in(Rect::new(0, 0, ui.w, H)).then(|| win_at(mx, my)).flatten() {
+            let w = &self.windows[k];
+            let id = w.win;
+            let items = vec![
+                header(&platinum::font::system().truncate(if w.title.is_empty() { "Untitled" } else { &w.title }, 260)),
+                MenuItem::sep(),
+                MenuItem::new(&format!("cs.winfront:{id}"), "Bring to Front"),
+                MenuItem::new(&format!("cs.winmin:{id}"), "Minimize").enabled(!w.minimized),
+                MenuItem::sep(),
+                MenuItem::new(&format!("cs.winclose:{id}"), "Close"),
+            ];
+            let (rx, ry) = ui.root_mouse();
+            chosen = ui.popup_menu_at(&items, rx, ry);
+        } else if ui.right_pressed_in(Rect::new(0, 0, ui.w, H)) {
             let items = vec![
                 MenuItem::new("cs.collapse", if self.collapsed { "Show Control Strip" } else { "Tuck Away Control Strip" }),
                 MenuItem::new("cs.side", if self.right { "Move to Left Side" } else { "Move to Right Side" }),
@@ -724,6 +835,44 @@ fn draw_speaker(c: &mut platinum::Canvas, x: i32, y: i32) {
 }
 
 /// The last volume read (percent, muted), for the speaker.
+/// Do Not Disturb: a crescent moon (filled in while it's on).
+fn draw_moon(c: &mut platinum::Canvas, x: i32, y: i32, on: bool) {
+    let (cx0, cy0, r) = (7.5f32, 7.5f32, 6.0f32);
+    let (cx1, cy1) = (10.5f32, 5.0f32);
+    for py in 0..16 {
+        for px in 0..16 {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let d0 = ((fx - cx0).powi(2) + (fy - cy0).powi(2)).sqrt();
+            let d1 = ((fx - cx1).powi(2) + (fy - cy1).powi(2)).sqrt();
+            if d0 <= r && d1 > r - 1.0 {
+                let edge = d0 > r - 1.0 || d1 < r;
+                let col = if edge { BLACK } else if on { platinum::rgb(0x33, 0x33, 0x99) } else { WHITE };
+                c.put(x + px, y + py, col);
+            }
+        }
+    }
+}
+
+/// Screen recording: a little movie camera, with a red light while
+/// recording.
+fn draw_record(c: &mut platinum::Canvas, x: i32, y: i32, on: bool) {
+    let body = Rect::new(x + 1, y + 5, 10, 8);
+    c.fill(body, gray(6));
+    c.outline(body, BLACK);
+    // The lens hood.
+    for i in 0..4 {
+        c.vline(x + 11 + i, y + 7 - i, y + 10 + i, BLACK);
+    }
+    // Reels.
+    for rx in [x + 2, x + 6] {
+        let r = Rect::new(rx, y + 1, 4, 4);
+        c.fill(r, WHITE);
+        c.outline(r, BLACK);
+    }
+    let light = Rect::new(x + 3, y + 7, 3, 3);
+    c.fill(light, if on { platinum::rgb(0xEE, 0x11, 0x11) } else { gray(0xA) });
+}
+
 static VOLUME: std::sync::Mutex<(i32, bool)> = std::sync::Mutex::new((50, false));
 
 /// Read the volume again (when the strip opens and after changes).
@@ -836,6 +985,31 @@ fn module_menu(m: Module) -> Vec<MenuItem> {
             v
         }
         Module::Bluetooth => crate::bluetooth::strip_menu(),
+        Module::AirPods => crate::airpods::menu(),
+        Module::DoNotDisturb => {
+            let on = platinum::Settings::load().bool_or("do-not-disturb", false);
+            vec![
+                MenuItem::new("cs.dnd", "Do Not Disturb").checked(on),
+                header(if on { "Notifications are held until you turn it off." } else { "Notifications appear as they arrive." }),
+                MenuItem::sep(),
+                MenuItem::new("cs.notes", "Notification Center…"),
+            ]
+        }
+        Module::Record => {
+            if crate::screenshot::recording() {
+                vec![header("Recording the Screen…"), MenuItem::sep(), MenuItem::new("cs.rec:stop", "Stop Recording")]
+            } else {
+                let audio = platinum::Settings::load().bool_or("record-audio", false);
+                vec![
+                    MenuItem::new("cs.rec:full", "Record Entire Screen"),
+                    MenuItem::new("cs.rec:area", "Record Part of the Screen…"),
+                    MenuItem::sep(),
+                    MenuItem::new("cs.rec-audio", "Record Sound").checked(audio),
+                    MenuItem::sep(),
+                    MenuItem::new("cs.rec:folder", "Show Recordings"),
+                ]
+            }
+        }
         Module::Battery => {
             let (cap, st) = battery().unwrap_or((0, "Unknown".into()));
             let st = if st.is_empty() { String::new() } else { format!(" ({})", st.replace("Not charging", "Not Charging")) };
@@ -896,6 +1070,27 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
     } else if let Some(l) = id.strip_prefix("cs.layer:") {
         let l = l.to_string();
         crate::apps::change_settings(cx, |s| s.set("control-strip-layer", &l));
+    } else if id == "cs.dnd" {
+        crate::apps::change_settings(cx, |s| {
+            let on = s.bool_or("do-not-disturb", false);
+            s.set_bool("do-not-disturb", !on);
+        });
+    } else if id == "cs.notes" {
+        crate::catalog::launch("notifications");
+    } else if id == "cs.rec-audio" {
+        crate::apps::change_settings(cx, |s| {
+            let on = s.bool_or("record-audio", false);
+            s.set_bool("record-audio", !on);
+        });
+    } else if let Some(a) = id.strip_prefix("cs.rec:") {
+        if a == "folder" {
+            let dir = crate::screenshot::folder();
+            let _ = std::fs::create_dir_all(&dir);
+            crate::catalog::launch_args("open", &[dir.to_string_lossy().to_string()]);
+        } else {
+            crate::catalog::launch_args("screenrec", &[format!("--{a}")]);
+        }
+    } else if crate::airpods::command(id) {
     } else if crate::bluetooth::strip_command(id) || crate::network::strip_command(id) {
     } else if id == "cs.hide" {
         crate::apps::change_settings(cx, |s| s.set_bool("control-strip", false));
