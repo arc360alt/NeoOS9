@@ -11,7 +11,7 @@ use neoui::xdg::{self, DesktopEntry};
 use neoui::{App, Cx, Key, Menu, MenuItem, TextBuf, Ui, WinId, WinKind, WindowSpec};
 use platinum::font;
 use platinum::widgets as pw;
-use platinum::{gray, icons, Canvas, Image, Rect, BLACK, WHITE};
+use platinum::{gray, icons, Image, Rect, BLACK, WHITE};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1845,27 +1845,12 @@ impl Seeker {
             None => true,
         };
         if stale {
-            let mut c = Canvas::new(w, h);
-            let pat = platinum::theme::pattern(s.pattern_id());
-            c.tile(&pat, Rect::new(0, 0, w, h), 0, 0);
-            if let Some(img) = s.wallpaper().and_then(|p| xdg::load_image(&p, w.min(h))) {
-                match s.wallpaper_mode() {
-                    "tile" => c.tile(&img, Rect::new(0, 0, w, h), 0, 0),
-                    "center" => c.image(&img, (w - img.w) / 2, (h - img.h) / 2),
-                    "stretch" => c.image_scaled(&img, Rect::new(0, 0, w, h)),
-                    "fit" => {
-                        let k = (w as f32 / img.w as f32).min(h as f32 / img.h as f32);
-                        let (iw, ih) = ((img.w as f32 * k) as i32, (img.h as f32 * k) as i32);
-                        c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
-                    }
-                    _ => {
-                        let k = (w as f32 / img.w as f32).max(h as f32 / img.h as f32);
-                        let (iw, ih) = ((img.w as f32 * k).ceil() as i32, (img.h as f32 * k).ceil() as i32);
-                        c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
-                    }
-                }
+            let changed = self.bg.as_ref().map(|b| b.0 != key).unwrap_or(true);
+            self.bg = Some((key, w, h, crate::login::desktop_picture(s, w, h)));
+            // The login screen shows the same desktop.
+            if changed {
+                std::thread::spawn(crate::login::sync_desktop_now);
             }
-            self.bg = Some((key, w, h, Image { w, h, px: c.px }));
         }
     }
 }

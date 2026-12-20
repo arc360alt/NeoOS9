@@ -319,6 +319,7 @@ impl MenuBar {
         let ours = cx.windows();
         let mut v = vec![];
         let list = x.get_prop_u32s(x.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW);
+        let desk = x.get_prop_u32s(x.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL).first().copied().unwrap_or(0);
         self.win_cache.retain(|w, _| list.contains(w));
         for w in list {
             if ours.contains(&w) {
@@ -337,6 +338,12 @@ impl MenuBar {
             let state = x.get_prop_u32s(w, a._NET_WM_STATE, AtomEnum::ATOM);
             if state.contains(&a._NET_WM_STATE_SKIP_TASKBAR) {
                 continue;
+            }
+            // Only the windows of the virtual desktop showing.
+            if let Some(&d) = x.get_prop_u32s(w, a._NET_WM_DESKTOP, AtomEnum::CARDINAL).first() {
+                if d != desk && d != 0xFFFF_FFFF {
+                    continue;
+                }
             }
             let apps = &self.apps;
             let (icon, title) = self.win_cache.entry(w).or_insert_with(|| (catalog::app_info(x, w, apps).icon, x.window_title(w))).clone();
@@ -1125,7 +1132,7 @@ impl App for MenuBar {
                         }
                         return true;
                     }
-                    if e.atom == a._NET_CLIENT_LIST {
+                    if e.atom == a._NET_CLIENT_LIST || e.atom == a._NET_CURRENT_DESKTOP {
                         if let Some(st) = &self.strip {
                             cx.redraw(st.win);
                         }

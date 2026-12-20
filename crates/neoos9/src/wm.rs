@@ -49,6 +49,10 @@ struct Client {
     collapsed: bool,
     /// Minimised into the Control Strip (modern minimise, when chosen).
     minimized: bool,
+    /// The virtual desktop it's on (STICKY: all of them).
+    desk: u32,
+    /// Unmapped because its desktop isn't showing.
+    desk_hidden: bool,
     zoom_restore: Option<(i32, i32, i32, i32)>,
     fs_restore: Option<(i32, i32, i32, i32)>,
     fullscreen: bool,
@@ -108,7 +112,17 @@ struct Wm {
     hidden_classes: Vec<String>,
     /// The outline shown where a dragged window will snap (0: not made yet).
     snap_win: Window,
+    /// Virtual desktops: the one showing and how many there are (1 when
+    /// they're switched off).
+    desk: u32,
+    ndesks: u32,
+    /// 1–9 and the Left/Right arrows (for Super+number, Super+Ctrl+arrow).
+    digit_keys: Vec<(u8, u32)>,
+    arrow_keys: Vec<(u8, i32)>,
 }
+
+/// _NET_WM_DESKTOP for windows on every desktop.
+const STICKY: u32 = 0xFFFF_FFFF;
 
 fn atoms(wm: &Wm) -> &Atoms {
     &wm.x.atoms
@@ -192,8 +206,16 @@ pub fn run() {
         media_keys,
         hidden_classes: vec![],
         snap_win: 0,
+        desk: 0,
+        ndesks: 1,
+        digit_keys: vec![],
+        arrow_keys: vec![],
     };
+    wm.load_desk_keys();
+    // Read the desktop that was showing before setup_ewmh resets it.
+    wm.start_desktops();
     wm.setup_ewmh();
+    wm.publish_desktops();
     wm.grab_keys();
     wm.update_monitors();
     let _ = wm.x.conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
@@ -299,7 +321,161 @@ impl Wm {
                 // Super+Space: Quick Find.
                 let _ = c.grab_key(true, root, ModMask::from(0x40u16 | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
             }
+            if self.ndesks > 1 {
+                // Super+1–9 (with Shift: move the window there),
+                // Super+Ctrl+Left/Right.
+                for &(k, _) in &self.digit_keys {
+                    for m in [0x40u16, 0x41] {
+                        let _ = c.grab_key(true, root, ModMask::from(m | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+                    }
+                }
+                for &(k, _) in &self.arrow_keys {
+                    for m in [0x44u16, 0x45] {
+                        let _ = c.grab_key(true, root, ModMask::from(m | extra), k, GrabMode::ASYNC, GrabMode::ASYNC);
+                    }
+                }
+            }
         }
+    }
+
+    fn load_desk_keys(&mut self) {
+        let km = self.x.keymap.borrow();
+        let mut d = vec![];
+        for n in 1..=9u32 {
+            for k in km.keycodes_for(0x30 + n) {
+                d.push((k, n - 1));
+            }
+        }
+        let mut a = vec![];
+        for (sym, dir) in [(0xFF51u32, -1), (0xFF53, 1)] {
+            for k in km.keycodes_for(sym) {
+                a.push((k, dir));
+            }
+        }
+        drop(km);
+        self.digit_keys = d;
+        self.arrow_keys = a;
+    }
+
+    // ---- virtual desktops ----------------------------------------------------------
+
+    /// How many desktops the settings ask for (1: switched off).
+    fn wanted_desks(&self) -> u32 {
+        if self.settings.bool_or("virtual-desktops", false) {
+            self.settings.str_or("desktop-count", "4").parse::<u32>().unwrap_or(4).clamp(2, 9)
+        } else {
+            1
+        }
+    }
+
+    /// At start (or a restart): carry on with the desktop that was showing.
+    fn start_desktops(&mut self) {
+        self.ndesks = self.wanted_desks();
+        let a = atoms(self).clone_atoms();
+        if self.ndesks > 1 {
+            let cur = self.x.get_prop_u32s(self.x.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL).first().copied().unwrap_or(0);
+            self.desk = cur.min(self.ndesks - 1);
+        }
+    }
+
+    fn publish_desktops(&self) {
+        let a = atoms(self);
+        let root = self.x.root;
+        self.x.set_cardinals(root, a._NET_NUMBER_OF_DESKTOPS, &[self.ndesks]);
+        self.x.set_cardinals(root, a._NET_CURRENT_DESKTOP, &[self.desk]);
+        let names: Vec<String> = (1..=self.ndesks).map(|n| if self.ndesks == 1 { "Desktop".to_string() } else { format!("Desktop {n}") }).collect();
+        let _ = self.x.conn.change_property8(PropMode::REPLACE, root, a._NET_DESKTOP_NAMES, a.UTF8_STRING, (names.join("\0") + "\0").as_bytes());
+    }
+
+    /// The settings changed: more or fewer desktops (or none).
+    fn apply_desktop_setting(&mut self) {
+        let n = self.wanted_desks();
+        if n == self.ndesks {
+            return;
+        }
+        if self.desk >= n {
+            self.switch_desktop(n - 1);
+        }
+        self.ndesks = n;
+        // Windows on desktops that went away come to the last one.
+        let lost: Vec<Window> = self.clients.values().filter(|c| c.desk != STICKY && c.desk >= n).map(|c| c.win).collect();
+        for w in lost {
+            self.move_to_desktop(w, n - 1);
+        }
+        self.publish_desktops();
+        let _ = self.x.conn.ungrab_key(Grab::ANY, self.x.root, ModMask::ANY);
+        self.grab_keys();
+    }
+
+    /// Show or hide a window for the desktop showing now.
+    fn sync_desk(&mut self, w: Window) {
+        let cur = self.desk;
+        let Some(c) = self.clients.get_mut(&w) else { return };
+        let away = c.desk != STICKY && c.desk != cur && matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility);
+        if away == c.desk_hidden {
+            return;
+        }
+        c.desk_hidden = away;
+        if c.hidden || c.minimized {
+            return;
+        }
+        if away {
+            if c.frame != 0 {
+                let _ = self.x.conn.unmap_window(c.frame);
+            } else {
+                c.ignore_unmaps += 1;
+                let _ = self.x.conn.unmap_window(w);
+            }
+        } else if c.frame != 0 {
+            let _ = self.x.conn.map_window(c.frame);
+        } else {
+            let _ = self.x.conn.map_window(w);
+        }
+    }
+
+    fn switch_desktop(&mut self, n: u32) {
+        if n >= self.ndesks || n == self.desk {
+            return;
+        }
+        self.desk = n;
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            self.sync_desk(w);
+        }
+        self.x.set_cardinals(self.x.root, atoms(self).clone_atoms()._NET_CURRENT_DESKTOP, &[n]);
+        // Focus what was last used there.
+        let lost = self.focused.and_then(|f| self.clients.get(&f)).map(|c| c.desk_hidden || c.ty == Ty::Desktop).unwrap_or(true);
+        if lost {
+            self.focused = None;
+            self.focus_fallback(None, None);
+        }
+        self.x.flush();
+    }
+
+    fn move_to_desktop(&mut self, w: Window, n: u32) {
+        if n >= self.ndesks && n != STICKY {
+            return;
+        }
+        let Some(c) = self.clients.get(&w) else { return };
+        if !matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) {
+            return;
+        }
+        // Its dialogs and palettes go with it.
+        let mut wins = vec![w];
+        wins.extend(self.clients.values().filter(|c| c.transient_for == Some(w)).map(|c| c.win));
+        let a = atoms(self).clone_atoms();
+        for x in wins {
+            if let Some(c) = self.clients.get_mut(&x) {
+                c.desk = n;
+            }
+            self.x.set_cardinals(x, a._NET_WM_DESKTOP, &[n]);
+            self.sync_desk(x);
+        }
+        if self.focused.and_then(|f| self.clients.get(&f)).map(|c| c.desk_hidden).unwrap_or(false) {
+            self.focused = None;
+            self.focus_fallback(None, None);
+        }
+        self.x.flush();
     }
 
     fn manage_existing(&mut self) {
@@ -494,6 +670,8 @@ impl Wm {
             has_grow: true,
             collapsed: false,
             minimized: false,
+            desk: 0,
+            desk_hidden: false,
             zoom_restore: None,
             fs_restore: None,
             fullscreen: false,
@@ -648,7 +826,20 @@ impl Wm {
         self.x.set_atoms(w, a._NET_WM_ALLOWED_ACTIONS, &[a._NET_WM_ACTION_MOVE, a._NET_WM_ACTION_RESIZE, a._NET_WM_ACTION_CLOSE, a._NET_WM_ACTION_SHADE, a._NET_WM_ACTION_FULLSCREEN, a._NET_WM_ACTION_MAXIMIZE_HORZ, a._NET_WM_ACTION_MAXIMIZE_VERT]);
         let strut = c.strut != [0; 4];
         let ty = c.ty;
+        // The desktop showing (a dialog: its window's; after a restart: the
+        // one it was on).
+        c.desk = if !matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) {
+            STICKY
+        } else if let Some(p) = c.transient_for.and_then(|p| self.clients.get(&p)) {
+            p.desk
+        } else if existing {
+            self.x.get_prop_u32s(w, a._NET_WM_DESKTOP, AtomEnum::CARDINAL).first().copied().filter(|&d| d < self.ndesks || d == STICKY).unwrap_or(self.desk)
+        } else {
+            self.desk
+        };
+        self.x.set_cardinals(w, a._NET_WM_DESKTOP, &[c.desk]);
         self.clients.insert(w, c);
+        self.sync_desk(w);
         self.stack.push(w);
         if strut {
             self.update_root_geometry();
@@ -961,6 +1152,11 @@ impl Wm {
             if matches!(c.ty, Ty::Dock | Ty::Notification | Ty::Splash) {
                 return;
             }
+            if c.desk_hidden {
+                let d = c.desk;
+                self.switch_desktop(d);
+            }
+            let c = &self.clients[&w];
             if c.hidden {
                 let class = c.class.clone();
                 self.show_class(&class);
@@ -1019,7 +1215,7 @@ impl Wm {
             self.focus(Some(p), false);
             return;
         }
-        let candidates: Vec<Window> = self.stack.iter().rev().copied().filter(|w| self.clients.get(w).map(|c| matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) && !c.hidden && !c.minimized).unwrap_or(false)).collect();
+        let candidates: Vec<Window> = self.stack.iter().rev().copied().filter(|w| self.clients.get(w).map(|c| matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) && !c.hidden && !c.minimized && !c.desk_hidden).unwrap_or(false)).collect();
         let same = class.and_then(|cl| candidates.iter().copied().find(|w| self.clients[w].class == cl));
         let target = same.or_else(|| self.history.iter().rev().copied().find(|w| candidates.contains(w))).or_else(|| candidates.first().copied());
         let target = target.or_else(|| self.clients.values().find(|c| c.ty == Ty::Desktop).map(|c| c.win));
@@ -1162,7 +1358,8 @@ impl Wm {
             return;
         }
         c.minimized = true;
-        if c.frame != 0 {
+        if c.desk_hidden {
+        } else if c.frame != 0 {
             let _ = self.x.conn.unmap_window(c.frame);
         } else {
             c.ignore_unmaps += 1;
@@ -1184,7 +1381,8 @@ impl Wm {
             return;
         }
         c.minimized = false;
-        if c.frame != 0 {
+        if c.desk_hidden {
+        } else if c.frame != 0 {
             let _ = self.x.conn.map_window(c.frame);
         } else {
             let _ = self.x.conn.map_window(w);
@@ -1276,7 +1474,8 @@ impl Wm {
         for w in &wins {
             let c = self.clients.get_mut(w).unwrap();
             c.hidden = true;
-            if c.frame != 0 {
+            if c.desk_hidden || c.minimized {
+            } else if c.frame != 0 {
                 let _ = self.x.conn.unmap_window(c.frame);
             } else {
                 c.ignore_unmaps += 1;
@@ -1300,7 +1499,8 @@ impl Wm {
         for w in wins {
             let c = self.clients.get_mut(&w).unwrap();
             c.hidden = false;
-            if c.frame != 0 {
+            if c.desk_hidden || c.minimized {
+            } else if c.frame != 0 {
                 let _ = self.x.conn.map_window(c.frame);
             } else {
                 let _ = self.x.conn.map_window(w);
@@ -1806,6 +2006,10 @@ impl Wm {
             for cl in classes {
                 self.show_class(&cl);
             }
+        } else if e.type_ == a._NET_CURRENT_DESKTOP {
+            self.switch_desktop(d[0]);
+        } else if e.type_ == a._NET_WM_DESKTOP {
+            self.move_to_desktop(w, d[0]);
         } else if e.type_ == a._NEOOS9_WM_CMD {
             match d[0] {
                 1 => self.reload_settings(),
@@ -1876,6 +2080,7 @@ impl Wm {
     fn reload_settings(&mut self) {
         self.settings = Settings::load();
         sound::configure(&self.settings);
+        self.apply_desktop_setting();
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         for w in wins {
             self.draw_frame(w);
@@ -1940,6 +2145,33 @@ impl Wm {
             let exe = neoui::xdg::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "neoos9".into());
             let _ = neoui::xdg::spawn(&[exe, "quickfind".into()], None);
             return;
+        }
+        if self.ndesks > 1 && st & 0x40 != 0 {
+            if let Some(&(_, n)) = self.digit_keys.iter().find(|k| k.0 == e.detail) {
+                if st & 1 != 0 {
+                    if let Some(f) = self.focused {
+                        self.move_to_desktop(f, n);
+                    }
+                } else {
+                    self.switch_desktop(n);
+                }
+                return;
+            }
+            if let Some(&(_, dir)) = self.arrow_keys.iter().find(|k| k.0 == e.detail) {
+                if st & 4 != 0 {
+                    let n = (self.desk as i32 + dir).rem_euclid(self.ndesks as i32) as u32;
+                    // Super+Ctrl+Shift+arrow: take the window along.
+                    let take = self.focused.filter(|_| st & 1 != 0);
+                    if let Some(f) = take {
+                        self.move_to_desktop(f, n);
+                    }
+                    self.switch_desktop(n);
+                    if let Some(f) = take {
+                        self.focus(Some(f), true);
+                    }
+                    return;
+                }
+            }
         }
         let ke = self.x.keymap.borrow().translate(e.detail, u16::from(e.state));
         let m = ke.mods;
@@ -2099,6 +2331,7 @@ impl Wm {
                     self.space_keys = km.keycodes_for(0x20);
                     self.media_keys = media_keys(&km);
                     drop(km);
+                    self.load_desk_keys();
                     self.grab_keys();
                 }
                 Event::Error(err) => {

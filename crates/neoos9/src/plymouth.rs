@@ -106,6 +106,7 @@ Window.SetBackgroundBottomColor(0.40, 0.40, 0.60);
 tile = Image("pattern" + sfx + ".png");
 bg = Sprite(tile.Tile(sw, sh));
 bg.SetZ(-100);
+WALLPAPER
 
 box_img = Image("box" + sfx + ".png");
 bx = Math.Int((sw - BW * k) / 2);
@@ -187,7 +188,35 @@ fn write_theme(dir: &Path) -> std::io::Result<()> {
     write(&bar_fill(&s), dir, "fill")?;
     write(&password_box(), dir, "password")?;
     write(&bullet(), dir, "bullet")?;
-    let script = SCRIPT.replace("BW", &BW.to_string()).replace("BH", &BH.to_string()).replace("BAR_X", &BAR_X.to_string()).replace("BAR_Y", &BAR_Y.to_string());
+    // The desktop picture, over the pattern, placed as on the desktop.
+    let wall = s.wallpaper().and_then(|p| neoui::xdg::load_image(&p, 2048)).map(|img| {
+        let k = (2560.0 / img.w.max(img.h) as f32).min(1.0);
+        if k < 1.0 {
+            img.resized((img.w as f32 * k) as i32, (img.h as f32 * k) as i32)
+        } else {
+            img
+        }
+    });
+    let wall_script = match &wall {
+        Some(img) => {
+            let mut c = Canvas::new(img.w, img.h);
+            c.image(img, 0, 0);
+            crate::login::save(&c, &dir.join("wallpaper.png"))?;
+            let place = match s.wallpaper_mode() {
+                "tile" => "wi = wall.Tile(sw, sh);",
+                "center" => "wi = wall;",
+                "stretch" => "wi = wall.Scale(sw, sh);",
+                "fit" => "f = Math.Min(sw / iw, sh / ih); wi = wall.Scale(Math.Int(iw * f), Math.Int(ih * f));",
+                _ => "f = Math.Max(sw / iw, sh / ih); wi = wall.Scale(Math.Int(iw * f) + 1, Math.Int(ih * f) + 1);",
+            };
+            format!("wall = Image(\"wallpaper.png\");\niw = wall.GetWidth();\nih = wall.GetHeight();\n{place}\nwsp = Sprite(wi);\nwsp.SetPosition(Math.Int((sw - wi.GetWidth()) / 2), Math.Int((sh - wi.GetHeight()) / 2), -90);\n")
+        }
+        None => {
+            let _ = std::fs::remove_file(dir.join("wallpaper.png"));
+            String::new()
+        }
+    };
+    let script = SCRIPT.replace("WALLPAPER", &wall_script).replace("BW", &BW.to_string()).replace("BH", &BH.to_string()).replace("BAR_X", &BAR_X.to_string()).replace("BAR_Y", &BAR_Y.to_string());
     std::fs::write(dir.join("neoos9.script"), script)?;
     let d = dir.display();
     std::fs::write(

@@ -332,7 +332,8 @@ pub fn run_splash() {
     let started = x.conn.intern_atom(false, b"_NEOOS9_STARTED").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
     let _ = x.conn.map_window(win);
     x.flush();
-    let pattern = theme::pattern(s.pattern_id());
+    // The desktop as it will look: pattern and desktop picture.
+    let backdrop = crate::login::desktop_picture(&s, w, h);
     let icons = splash_icons();
     let logo = icons::logo(64);
     let t0 = std::time::Instant::now();
@@ -358,15 +359,7 @@ pub fn run_splash() {
         }
         // Draw.
         let mut c = platinum::Canvas::new(w, h);
-        let mut y = 0;
-        while y < h {
-            let mut xx = 0;
-            while xx < w {
-                c.image(&pattern, xx, y);
-                xx += pattern.w.max(1);
-            }
-            y += pattern.h.max(1);
-        }
+        c.image(&backdrop, 0, 0);
         let (bw, bh) = (380, 200);
         let b = Rect::new((w - bw) / 2, (h - bh) / 2 - 30, bw, bh);
         c.fill(b.offset(2, 2), gray(3));

@@ -42,6 +42,83 @@ fn image_canvas(img: &platinum::Image) -> Canvas {
     c
 }
 
+/// The desktop as Seeker draws it: the pattern, with the desktop picture
+/// (if there is one) over it, placed as chosen in Appearance.
+pub(crate) fn desktop_picture(s: &platinum::Settings, w: i32, h: i32) -> platinum::Image {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut c = Canvas::new(w, h);
+    let pat = platinum::theme::pattern(s.pattern_id());
+    c.tile(&pat, Rect::new(0, 0, w, h), 0, 0);
+    if let Some(img) = s.wallpaper().and_then(|p| neoui::xdg::load_image(&p, w.min(h))) {
+        match s.wallpaper_mode() {
+            "tile" => c.tile(&img, Rect::new(0, 0, w, h), 0, 0),
+            "center" => c.image(&img, (w - img.w) / 2, (h - img.h) / 2),
+            "stretch" => c.image_scaled(&img, Rect::new(0, 0, w, h)),
+            "fit" => {
+                let k = (w as f32 / img.w as f32).min(h as f32 / img.h as f32);
+                let (iw, ih) = ((img.w as f32 * k) as i32, (img.h as f32 * k) as i32);
+                c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
+            }
+            _ => {
+                let k = (w as f32 / img.w as f32).max(h as f32 / img.h as f32);
+                let (iw, ih) = ((img.w as f32 * k).ceil() as i32, (img.h as f32 * k).ceil() as i32);
+                c.image_scaled(&img, Rect::new((w - iw) / 2, (h - ih) / 2, iw, ih));
+            }
+        }
+    }
+    platinum::Image { w, h, px: c.px }
+}
+
+/// The login theme's own folder for the user's desktop: made (and given to
+/// the user) when the theme is installed, so the login screen can follow
+/// the desktop without asking for a password each time.
+pub(crate) fn user_dir() -> std::path::PathBuf {
+    std::env::var_os("NEOOS9_LOGIN_DESKTOP_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(crate::updater::THEME_DIR).join("desktop"))
+}
+
+fn writable(p: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Give the login screen the desktop's pattern and picture (`w`×`h`: the
+/// main display, in Platinum pixels). Does nothing until the login theme
+/// has a folder for it.
+pub(crate) fn sync_desktop(s: &platinum::Settings, w: i32, h: i32) {
+    let dir = user_dir();
+    if !dir.is_dir() || !writable(&dir) {
+        return;
+    }
+    let wall = s.wallpaper().filter(|p| p.exists());
+    let stamp = wall.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let key = format!("{}|{}|{stamp}|{}|{w}x{h}", s.pattern_id(), wall.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), s.wallpaper_mode());
+    if std::fs::read_to_string(dir.join("key")).ok().as_deref() == Some(key.as_str()) {
+        return;
+    }
+    let put = |name: &str, c: &Canvas| -> bool {
+        let tmp = dir.join(format!(".{name}.tmp"));
+        save(c, &tmp).is_ok() && std::fs::rename(&tmp, dir.join(name)).is_ok()
+    };
+    let mut ok = put("pattern.png", &image_canvas(&platinum::theme::pattern(s.pattern_id())));
+    if wall.is_some() {
+        ok &= put("background.png", &image_canvas(&desktop_picture(s, w, h)));
+    } else {
+        let _ = std::fs::remove_file(dir.join("background.png"));
+    }
+    if ok {
+        let _ = std::fs::write(dir.join("key"), key);
+    }
+}
+
+/// `sync_desktop` for the main display, with the saved settings.
+pub(crate) fn sync_desktop_now() {
+    let s = platinum::Settings::load();
+    let Ok(x) = neoui::X::connect() else { return };
+    let m = x.primary_monitor();
+    let sc = s.scale();
+    sync_desktop(&s, m.w / sc, m.h / sc);
+}
+
 /// Text on a transparent background, as an image.
 fn text(t: &str, f: &font::Font, color: u32) -> Canvas {
     let w = f.width(t).max(1) + 2;
@@ -282,7 +359,11 @@ Rectangle {
         scale: root.px
         transformOrigin: Item.TopLeft
 
-        Image { anchors.fill: parent; source: "pattern.png"; fillMode: Image.Tile; smooth: false }
+        // The desktop: its pattern and picture, kept up to date by NeoOS in
+        // desktop/ (the pattern from when the theme was made otherwise).
+        Image { id: userPattern; source: "desktop/pattern.png"; visible: false; cache: false }
+        Image { anchors.fill: parent; source: userPattern.status === Image.Ready ? "desktop/pattern.png" : "pattern.png"; fillMode: Image.Tile; smooth: false; cache: false }
+        Image { anchors.fill: parent; source: "desktop/background.png"; fillMode: Image.PreserveAspectCrop; smooth: true; cache: false; visible: status === Image.Ready }
 
         // The menu bar: the NeoOS logo and a clock.
         Image { x: 0; y: 0; width: parent.width; height: @BAR@; source: "menubar.png"; fillMode: Image.Stretch; smooth: false }

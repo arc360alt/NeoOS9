@@ -42,7 +42,7 @@ const KINDS: &[(&str, Kind, i32, i32)] = &[
     ("startup", Kind::Startup, 460, 380),
     ("network", Kind::Network, 460, 320),
     ("menu", Kind::MenuOptions, 420, 340),
-    ("controlstrip", Kind::ControlStrip, 420, 500),
+    ("controlstrip", Kind::ControlStrip, 420, 566),
     ("defaultapps", Kind::DefaultApps, 460, 484),
     ("softwareupdate", Kind::SoftwareUpdate, 440, 372),
     ("backup", Kind::Backup, 440, 320),
@@ -53,6 +53,7 @@ pub(crate) struct XrandrOutput {
     pub name: String,
     pub connected: bool,
     pub current: Option<String>,
+    pub current_rate: Option<String>,
     pub modes: Vec<(String, Vec<String>)>,
     pub primary: bool,
 }
@@ -227,7 +228,7 @@ pub(crate) fn parse_xrandr() -> Vec<XrandrOutput> {
         if !l.starts_with(' ') {
             let f: Vec<&str> = l.split_whitespace().collect();
             if f.len() >= 2 && (f[1] == "connected" || f[1] == "disconnected") {
-                v.push(XrandrOutput { name: f[0].into(), connected: f[1] == "connected", current: None, modes: vec![], primary: f.contains(&"primary") });
+                v.push(XrandrOutput { name: f[0].into(), connected: f[1] == "connected", current: None, current_rate: None, modes: vec![], primary: f.contains(&"primary") });
             }
         } else if let Some(o) = v.last_mut() {
             let mut f = l.split_whitespace();
@@ -237,6 +238,7 @@ pub(crate) fn parse_xrandr() -> Vec<XrandrOutput> {
                 let clean = r.trim_end_matches(['*', '+']);
                 if r.contains('*') {
                     o.current = Some(mode.to_string());
+                    o.current_rate = Some(clean.to_string());
                 }
                 if !clean.is_empty() {
                     rates.push(clean.to_string());
@@ -427,8 +429,10 @@ impl Panel {
     fn select_output(&mut self, i: usize) {
         self.out_sel = i;
         if let Some(o) = self.outputs.get(i) {
-            self.mode_sel = o.current.as_ref().and_then(|c| o.modes.iter().position(|m| &m.0 == c)).unwrap_or(0);
-            self.rate_sel = 0;
+            // The line holding the current rate, as a mode can be listed twice.
+            let cur = o.modes.iter().position(|m| Some(&m.0) == o.current.as_ref() && m.1.iter().any(|r| Some(r) == o.current_rate.as_ref()));
+            self.mode_sel = cur.or_else(|| o.current.as_ref().and_then(|c| o.modes.iter().position(|m| &m.0 == c))).unwrap_or(0);
+            self.rate_sel = o.modes.get(self.mode_sel).and_then(|m| m.1.iter().position(|r| Some(r) == o.current_rate.as_ref())).unwrap_or(0);
         }
     }
 
@@ -649,6 +653,11 @@ impl Panel {
                 if ui.popup(Rect::new(px + 236, by + 44, 120, 20), &mnames, &mut msel) {
                     let m = modes[msel].0;
                     change_settings(ui.cx, |s| s.set("wallpaper-mode", m));
+                }
+                // The boot screen is in the startup image, so it's only
+                // brought up to date when asked (it needs the password).
+                if std::path::Path::new(crate::updater::BOOT_THEME_DIR).join("neoos9.plymouth").exists() && ui.button(Rect::new(px + 176, by + 74, 170, 20), "Use on Boot Screen…") {
+                    let _ = xdg::spawn(&crate::catalog::argv("boot-screen-update"), None);
                 }
                 ui.small(px, pane.bottom() - 30, "Add your own patterns (PNG) to:");
                 ui.small(px, pane.bottom() - 16, &format!("{}", theme::data_dir().join("patterns").display()));
@@ -988,7 +997,8 @@ impl Panel {
             self.rate_sel = rs;
         }
         let cur = o.current.clone().unwrap_or_default();
-        ui.small(16, 124, &format!("Currently: {}", cur.replace('x', " × ")));
+        let hz = o.current_rate.as_ref().map(|r| format!(", {r} Hz")).unwrap_or_default();
+        ui.small(16, 124, &format!("Currently: {}{hz}", cur.replace('x', " × ")));
         let mut primary = o.primary;
         if ui.checkbox(16, 136, "Show the menu bar on this display (main display)", &mut primary) && primary {
             let name = o.name.clone();
@@ -1009,15 +1019,14 @@ impl Panel {
                 match run_cmd("xrandr", &a) {
                     Ok(()) => {
                         let (out, m) = (o.name.clone(), mode.clone());
-                        change_settings(ui.cx, |s| {
-                            s.set("monitor-output", &out);
-                            s.set("monitor-mode", &m);
-                        });
+                        let v = set_saved_mode(&ui.cx.settings, &out, &m, rates.get(self.rate_sel).map(|r| r.as_str()));
+                        change_settings(ui.cx, |s| s.set("monitor-modes", &v));
                         self.status = "The display was changed. NeoOS will use it again next time you log in.".into();
                     }
                     Err(e) => self.status = format!("The display could not be changed: {e}"),
                 }
                 self.outputs = parse_xrandr();
+                self.select_output(self.out_sel.min(self.outputs.len().saturating_sub(1)));
             }
         }
         if ui.button(Rect::new(w - 196, 170, 88, 20), "Refresh") {
@@ -1061,7 +1070,7 @@ impl Panel {
             let mut k = ARRANGE.iter().position(|a| a.0 == cur).unwrap_or(0);
             if ui.popup_str(Rect::new(110, 234, 200, 20), &opts, &mut k) {
                 let name = o.name.clone();
-                match arrange(&name, &main, ARRANGE[k].0) {
+                match arrange(&name, &main, ARRANGE[k].0, saved_mode(&ui.cx.settings, &name)) {
                     Ok(()) => {
                         let v = set_arrangement(&ui.cx.settings, &name, ARRANGE[k].0);
                         change_settings(ui.cx, |s| s.set("monitor-arrange", &v));
@@ -1385,7 +1394,9 @@ impl Panel {
             let (col, row) = (i as i32 % 2, i as i32 / 2);
             let avail = m.available();
             let mut v = avail && !off.iter().any(|o| o == id);
-            if ui.checkbox_ex(26 + col * 190, 148 + y + row * 24, label, &mut v, avail && shown) {
+            // The desktops button only means something with them on.
+            let usable = *m != crate::strip::Module::Desktops || s.bool_or("virtual-desktops", false);
+            if ui.checkbox_ex(26 + col * 190, 148 + y + row * 24, label, &mut v, avail && shown && usable) {
                 let mut off = off.clone();
                 off.retain(|o| o != id);
                 if !v {
@@ -1409,6 +1420,27 @@ impl Panel {
                 change_settings(ui.cx, |s| s.set("tray-location", if loc == 1 { "menubar" } else { "auto" }));
             }
         }
+        // Virtual desktops (off unless chosen here).
+        let dy = 344 + y;
+        ui.group(Rect::new(12, dy, w - 24, 92), "Virtual Desktops");
+        let mut on = s.bool_or("virtual-desktops", false);
+        if ui.checkbox(26, dy + 20, "Use virtual desktops", &mut on) {
+            change_settings(ui.cx, |s| s.set_bool("virtual-desktops", on));
+        }
+        let counts: Vec<String> = (2..=9).map(|n| n.to_string()).collect();
+        let mut n = (s.str_or("desktop-count", "4").parse::<usize>().unwrap_or(4).clamp(2, 9)) - 2;
+        ui.label(236, dy + 34, "Desktops:");
+        let pr = Rect::new(306, dy + 20, w - 336, 20);
+        if on {
+            if ui.popup(pr, &counts, &mut n) {
+                let v = (n + 2).to_string();
+                change_settings(ui.cx, |s| s.set("desktop-count", &v));
+            }
+        } else {
+            platinum::widgets::popup_button(ui.c, pr, &counts[n], false, false);
+        }
+        ui.small(26, dy + 58, "Super+1–9 switches desktops; add Shift to take the front");
+        ui.small(26, dy + 71, "window along. One small strip button shows where you are.");
     }
 
     fn startup(&mut self, ui: &mut Ui) {
@@ -1649,8 +1681,55 @@ fn set_arrangement(s: &Settings, out: &str, how: &str) -> String {
     v.join(",")
 }
 
-/// Place display `out` relative to `main` with xrandr.
-pub fn arrange(out: &str, main: &str, how: &str) -> Result<(), String> {
+/// The mode and refresh rate chosen for display `out` in Monitors
+/// (`monitor-modes` = `OUT:WxH@RATE,…`). Older settings kept one display's
+/// mode in `monitor-output`/`monitor-mode`, without a rate.
+pub fn saved_mode(s: &Settings, out: &str) -> Option<(String, Option<String>)> {
+    let found = s.str_or("monitor-modes", "").split(',').find_map(|p| p.split_once(':').filter(|(o, _)| *o == out).map(|(_, m)| m.to_string()));
+    if let Some(m) = found {
+        return match m.split_once('@') {
+            Some((mode, rate)) => Some((mode.into(), Some(rate.into()).filter(|r: &String| !r.is_empty()))),
+            None => Some((m, None)),
+        };
+    }
+    (s.get("monitor-output") == Some(out)).then(|| s.get("monitor-mode").filter(|m| !m.is_empty()).map(|m| (m.to_string(), None))).flatten()
+}
+
+pub fn set_saved_mode(s: &Settings, out: &str, mode: &str, rate: Option<&str>) -> String {
+    let mut v: Vec<String> = s.str_or("monitor-modes", "").split(',').filter(|p| !p.is_empty() && !p.starts_with(&format!("{out}:"))).map(String::from).collect();
+    v.push(match rate {
+        Some(r) => format!("{out}:{mode}@{r}"),
+        None => format!("{out}:{mode}"),
+    });
+    v.join(",")
+}
+
+/// xrandr arguments that set display `out` to a saved mode, or to its preferred one.
+fn mode_args(mode: &Option<(String, Option<String>)>) -> Vec<String> {
+    match mode {
+        Some((m, r)) => {
+            let mut a = vec!["--mode".to_string(), m.clone()];
+            if let Some(r) = r {
+                a.push("--rate".into());
+                a.push(r.clone());
+            }
+            a
+        }
+        None => vec!["--auto".into()],
+    }
+}
+
+/// Set display `out` to its saved mode and rate.
+pub fn apply_saved_mode(s: &Settings, out: &str) -> bool {
+    let Some(m) = saved_mode(s, out) else { return false };
+    let mut args = vec!["--output".to_string(), out.to_string()];
+    args.extend(mode_args(&Some(m)));
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_cmd("xrandr", &a).is_ok()
+}
+
+/// Place display `out` relative to `main` with xrandr, at `mode` (or its preferred mode).
+pub fn arrange(out: &str, main: &str, how: &str, mode: Option<(String, Option<String>)>) -> Result<(), String> {
     let rel = match how {
         "left" => "--left-of",
         "above" => "--above",
@@ -1659,5 +1738,14 @@ pub fn arrange(out: &str, main: &str, how: &str) -> Result<(), String> {
         "off" => return run_cmd("xrandr", &["--output", out, "--off"]),
         _ => "--right-of",
     };
-    run_cmd("xrandr", &["--output", out, "--auto", rel, main])
+    let mut args = vec!["--output".to_string(), out.to_string()];
+    args.extend(mode_args(&mode));
+    args.push(rel.into());
+    args.push(main.into());
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    match run_cmd("xrandr", &a) {
+        // A saved mode the display no longer offers: fall back to its preferred one.
+        Err(_) if mode.is_some() => run_cmd("xrandr", &["--output", out, "--auto", rel, main]),
+        r => r,
+    }
 }

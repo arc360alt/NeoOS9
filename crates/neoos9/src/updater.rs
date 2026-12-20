@@ -233,7 +233,20 @@ fn update_login_theme() {
 /// if sudo needs none).
 pub fn copy_login_theme(password: Option<&str>) -> Result<(), String> {
     let (src, dst) = (new_theme().to_string_lossy().to_string(), THEME_DIR.to_string());
-    sudo(password, &["cp", "-rT", &src, &dst], None)
+    // Plus a folder of the user's own in it, so the login screen can show
+    // their desktop pattern and picture as they change them.
+    let user = unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        (!pw.is_null()).then(|| std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().to_string())
+    };
+    let r = match user.filter(|u| u != "root") {
+        Some(u) => sudo(password, &["sh", "-c", "cp -rT \"$1\" \"$2\" && mkdir -p \"$2/desktop\" && chown \"$3\" \"$2/desktop\"", "sh", &src, &dst, &u], None),
+        None => sudo(password, &["cp", "-rT", &src, &dst], None),
+    };
+    if r.is_ok() {
+        crate::login::sync_desktop_now();
+    }
+    r
 }
 
 /// The Intel X driver's tear-free setting (read when X starts).

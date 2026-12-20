@@ -104,6 +104,7 @@ pub enum Module {
     DoNotDisturb,
     Record,
     AirPods,
+    Desktops,
 }
 
 pub const ALL: &[(Module, &str, &str)] = &[
@@ -118,6 +119,7 @@ pub const ALL: &[(Module, &str, &str)] = &[
     (Module::DoNotDisturb, "dnd", "Do Not Disturb"),
     (Module::Record, "record", "Screen Recording"),
     (Module::AirPods, "airpods", "AirPods"),
+    (Module::Desktops, "desktops", "Virtual Desktops"),
 ];
 
 impl Module {
@@ -150,6 +152,7 @@ impl Module {
                 Module::Record => "ext-camera",
                 Module::DoNotDisturb => "sf-system-logs",
                 Module::AirPods => "ext-audio",
+                Module::Desktops => "ext-display",
             },
             if size > 16 { 32 } else { 16 },
         )?;
@@ -161,7 +164,12 @@ impl Module {
 pub fn enabled_modules(s: &platinum::Settings) -> Vec<Module> {
     let off: Vec<&str> = s.str_or("control-strip-off", "").split(',').map(str::trim).collect();
     // AirPods only while some are connected.
-    ALL.iter().filter(|m| !off.contains(&m.1) && m.0.available() && (m.0 != Module::AirPods || crate::airpods::current().is_some())).map(|m| m.0).collect()
+    // Virtual Desktops only while they're switched on.
+    let desks = s.bool_or("virtual-desktops", false);
+    ALL.iter()
+        .filter(|m| !off.contains(&m.1) && m.0.available() && (m.0 != Module::AirPods || crate::airpods::current().is_some()) && (m.0 != Module::Desktops || desks))
+        .map(|m| m.0)
+        .collect()
 }
 
 /// Whether the AirPods module is switched on (it shows while AirPods are
@@ -557,7 +565,7 @@ impl Strip {
             let iy = (H - IC) / 2;
             let m = self.modules[k];
             match m {
-                Module::Battery | Module::Sound | Module::DoNotDisturb | Module::AirPods | Module::Record => {
+                Module::Battery | Module::Sound | Module::DoNotDisturb | Module::AirPods | Module::Record | Module::Desktops => {
                     // Drawn at 16 pixels, then scaled to the strip's size.
                     let mut small = platinum::Canvas::new(16, 16);
                     small.fill(Rect::new(0, 0, 16, 16), gray(0xC));
@@ -566,6 +574,7 @@ impl Strip {
                         Module::DoNotDisturb => draw_moon(&mut small, 0, 0, ui.cx.settings.bool_or("do-not-disturb", false)),
                         Module::AirPods => crate::airpods::draw_icon(&mut small, 0, 0),
                         Module::Record => draw_record(&mut small, 0, 0, crate::screenshot::recording()),
+                        Module::Desktops => draw_desktops(&mut small, 0, 0, current_desktop(&ui.cx.x) + 1),
                         _ => draw_battery(&mut small, 0, 3),
                     }
                     let img = small.snapshot(Rect::new(0, 0, 16, 16));
@@ -853,6 +862,44 @@ fn draw_moon(c: &mut platinum::Canvas, x: i32, y: i32, on: bool) {
     }
 }
 
+/// Virtual desktops: a screen in front of another, showing the number of
+/// the one in use.
+fn draw_desktops(c: &mut platinum::Canvas, x: i32, y: i32, n: u32) {
+    let back = Rect::new(x + 4, y + 1, 11, 9);
+    c.fill(back, gray(9));
+    c.outline(back, BLACK);
+    let front = Rect::new(x + 1, y + 4, 11, 10);
+    c.fill(front, WHITE);
+    c.outline(front, BLACK);
+    // The number, in a tiny 3×5 digit.
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 3, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 1, 2, 2],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    let g = DIGITS[(n % 10) as usize];
+    let (gx, gy) = (front.x + 4, front.y + 2);
+    for (row, bits) in g.iter().enumerate() {
+        for col in 0..3 {
+            if bits & (4 >> col) != 0 {
+                c.put(gx + col, gy + row as i32, BLACK);
+            }
+        }
+    }
+}
+
+/// The virtual desktop showing (0-based).
+fn current_desktop(x: &neoui::X) -> u32 {
+    x.get_prop_u32s(x.root, x.atoms._NET_CURRENT_DESKTOP, x11rb::protocol::xproto::AtomEnum::CARDINAL).first().copied().unwrap_or(0)
+}
+
 /// Screen recording: a little movie camera, with a red light while
 /// recording.
 fn draw_record(c: &mut platinum::Canvas, x: i32, y: i32, on: bool) {
@@ -986,6 +1033,19 @@ fn module_menu(m: Module) -> Vec<MenuItem> {
         }
         Module::Bluetooth => crate::bluetooth::strip_menu(),
         Module::AirPods => crate::airpods::menu(),
+        Module::Desktops => {
+            let n = platinum::Settings::load().str_or("desktop-count", "4").parse::<u32>().unwrap_or(4).clamp(2, 9);
+            let cur = neoui::X::connect().ok().map(|x| current_desktop(&x)).unwrap_or(0);
+            let mut v: Vec<MenuItem> = (0..n).map(|d| MenuItem::new(&format!("cs.desk:{d}"), &format!("Desktop {}", d + 1)).checked(d == cur)).collect();
+            v.push(MenuItem::sep());
+            v.push(header("Move the Front Window To:"));
+            for d in (0..n).filter(|&d| d != cur) {
+                v.push(MenuItem::new(&format!("cs.deskmove:{d}"), &format!("    Desktop {}", d + 1)));
+            }
+            v.push(MenuItem::sep());
+            v.push(MenuItem::new("mb.builtin:panel:controlstrip", "Control Strip Settings…"));
+            v
+        }
         Module::DoNotDisturb => {
             let on = platinum::Settings::load().bool_or("do-not-disturb", false);
             vec![
@@ -1051,13 +1111,19 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
         let _ = run_cmd("playerctl", &[a]);
     } else if let Some(rest) = id.strip_prefix("cs.res:") {
         if let Some((out, mode)) = rest.split_once(':') {
-            match run_cmd("xrandr", &["--output", out, "--mode", mode]) {
+            // Keep the refresh rate when the display offers it at the new size.
+            let rate = panels::parse_xrandr().into_iter().find(|o| o.name == out).and_then(|o| {
+                let r = o.current_rate?;
+                o.modes.iter().any(|m| m.0 == mode && m.1.contains(&r)).then_some(r)
+            });
+            let mut args = vec!["--output", out, "--mode", mode];
+            if let Some(r) = &rate {
+                args.extend(["--rate", r.as_str()]);
+            }
+            match run_cmd("xrandr", &args) {
                 Ok(()) => {
-                    let (o, m) = (out.to_string(), mode.to_string());
-                    crate::apps::change_settings(cx, |s| {
-                        s.set("monitor-output", &o);
-                        s.set("monitor-mode", &m);
-                    });
+                    let v = panels::set_saved_mode(&cx.settings, out, mode, rate.as_deref());
+                    crate::apps::change_settings(cx, |s| s.set("monitor-modes", &v));
                 }
                 Err(e) => cx.alert(None, "err", "stop", "The display could not be changed.", &e, &["OK"]),
             }
@@ -1070,6 +1136,13 @@ pub fn command(cx: &mut Cx, id: &str) -> bool {
     } else if let Some(l) = id.strip_prefix("cs.layer:") {
         let l = l.to_string();
         crate::apps::change_settings(cx, |s| s.set("control-strip-layer", &l));
+    } else if let Some(d) = id.strip_prefix("cs.desk:").and_then(|d| d.parse::<u32>().ok()) {
+        cx.x.wm_request(cx.x.root, cx.x.atoms._NET_CURRENT_DESKTOP, [d, 0, 0, 0, 0]);
+    } else if let Some(d) = id.strip_prefix("cs.deskmove:").and_then(|d| d.parse::<u32>().ok()) {
+        let x = &cx.x;
+        if let Some(w) = x.get_window_prop(x.root, x.atoms._NET_ACTIVE_WINDOW).filter(|&w| w != 0) {
+            x.wm_request(w, x.atoms._NET_WM_DESKTOP, [d, 2, 0, 0, 0]);
+        }
     } else if id == "cs.dnd" {
         crate::apps::change_settings(cx, |s| {
             let on = s.bool_or("do-not-disturb", false);

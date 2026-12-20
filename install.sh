@@ -406,6 +406,12 @@ setup_login_screen() {
     fi
     echo "Installing the NeoOS login screen…"
     $SUDOCMD "$PREFIX/bin/neoos9" login-theme /usr/share/sddm/themes/neoos9 || { echo "(Could not write the login screen.)"; return 0; }
+    # A folder of your own in it: NeoOS keeps your desktop pattern and
+    # picture there, so the login screen matches the desktop.
+    OWNER=${SUDO_USER:-$(id -un)}
+    if [ "$OWNER" != root ]; then
+        $SUDOCMD mkdir -p /usr/share/sddm/themes/neoos9/desktop && $SUDOCMD chown "$OWNER" /usr/share/sddm/themes/neoos9/desktop
+    fi
     $SUDOCMD mkdir -p /etc/sddm.conf.d
     printf '[Theme]\nCurrent=neoos9\n' | $SUDOCMD tee /etc/sddm.conf.d/zz-neoos9.conf >/dev/null
     # /etc/sddm.conf is read last and would win.

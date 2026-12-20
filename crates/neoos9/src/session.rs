@@ -90,30 +90,134 @@ pub fn apply_saved_settings() {
         run(&["xset", "s", "off"]);
         run(&["xset", "-dpms"]);
     }
-    if let Some(mode) = s.get("monitor-mode").filter(|m| !m.is_empty()) {
-        if let Some(out) = s.get("monitor-output") {
-            run(&["xrandr", "--output", out, "--mode", mode]);
-        }
-    }
     if xdg::which("xrandr").is_some() {
-        apply_tear_free();
-    }
-    // Extra displays, arranged as they were set in Monitors.
-    if xdg::which("xrandr").is_some() && !s.str_or("monitor-arrange", "").is_empty() {
+        // Each display's resolution and refresh rate, then where the extra ones sit.
         let outs = crate::panels::parse_xrandr();
-        if let Some(main) = outs.iter().find(|o| o.primary && o.connected).or_else(|| outs.iter().find(|o| o.connected)).map(|o| o.name.clone()) {
-            for o in outs.iter().filter(|o| o.connected && o.name != main) {
+        let main = outs.iter().find(|o| o.primary && o.connected).or_else(|| outs.iter().find(|o| o.connected)).map(|o| o.name.clone());
+        if let Some(main) = &main {
+            crate::panels::apply_saved_mode(&s, main);
+        }
+        let arranged = !s.str_or("monitor-arrange", "").is_empty();
+        for o in outs.iter().filter(|o| o.connected && Some(&o.name) != main.as_ref()) {
+            let mode = crate::panels::saved_mode(&s, &o.name);
+            if arranged {
                 let how = crate::panels::arrangement(&s, &o.name);
-                let _ = crate::panels::arrange(&o.name, &main, &how);
+                let _ = crate::panels::arrange(&o.name, main.as_deref().unwrap_or_default(), &how, mode);
+            } else if mode.is_some() {
+                crate::panels::apply_saved_mode(&s, &o.name);
             }
         }
+        apply_tear_free();
     }
     if let Some(l) = s.get("keyboard-layout").filter(|l| !l.is_empty()) {
         run(&["setxkbmap", "-layout", l]);
     }
 }
 
-fn autostart() {
+/// This user's processes as (pid, command name).
+fn own_processes() -> Vec<(u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let Ok(rd) = std::fs::read_dir("/proc") else { return vec![] };
+    rd.flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            if e.metadata().ok()?.uid() != uid {
+                return None;
+            }
+            let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
+            Some((pid, comm.trim().to_string()))
+        })
+        .collect()
+}
+
+fn proc_env(pid: u32, key: &str) -> Option<String> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let pre = format!("{key}=");
+    env.split(|b| *b == 0).find_map(|v| std::str::from_utf8(v).ok()?.strip_prefix(&pre).map(String::from))
+}
+
+/// Whether anything still answers on a D-Bus address.
+fn bus_alive(addr: &str) -> bool {
+    match zbus::blocking::connection::Builder::address(addr) {
+        Ok(b) => b.method_timeout(Duration::from_secs(2)).build().is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Whether PipeWire's own config starts `prog` (Void links these in by hand).
+fn pipewire_config_runs(prog: &str) -> bool {
+    let home = platinum::theme::home();
+    let user = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("pipewire/pipewire.conf.d");
+    [PathBuf::from("/usr/share/pipewire/pipewire.conf.d"), PathBuf::from("/etc/pipewire/pipewire.conf.d"), user].iter().any(|d| {
+        std::fs::read_dir(d).map(|rd| rd.flatten().any(|e| std::fs::read_to_string(e.path()).map(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("context.exec") && l.contains(prog))).unwrap_or(false))).unwrap_or(false)
+    })
+}
+
+const AUDIO: [&str; 3] = ["pipewire", "pipewire-pulse", "wireplumber"];
+/// Authentication agents, by command name (cut to 15 characters) and path.
+const POLKIT_AGENTS: [(&str, &[&str]); 6] = [
+    ("polkit-kde-auth", &["/usr/libexec/polkit-kde-authentication-agent-1", "/usr/lib/polkit-kde-authentication-agent-1", "/usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1"]),
+    ("polkit-gnome-au", &["/usr/libexec/polkit-gnome-authentication-agent-1", "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1", "/usr/lib/polkit-gnome-authentication-agent-1"]),
+    ("polkit-mate-aut", &["/usr/libexec/polkit-mate-authentication-agent-1", "/usr/lib/mate-polkit/polkit-mate-authentication-agent-1"]),
+    ("lxpolkit", &["/usr/bin/lxpolkit"]),
+    ("xfce-polkit", &["/usr/libexec/xfce-polkit", "/usr/lib/xfce-polkit/xfce-polkit"]),
+    ("lxqt-policykit", &["/usr/bin/lxqt-policykit-agent"]),
+];
+
+/// Start PipeWire and a password (polkit) agent for this login, unless they
+/// already run. Returns the programs it took care of, so autostart entries
+/// for them are skipped.
+fn start_services() -> Vec<&'static str> {
+    let s = platinum::Settings::load();
+    let procs = own_processes();
+    let mut handled = vec![];
+    // PipeWire. One left over from an earlier login still talks to that
+    // login's (gone) session bus, so apps here get no sound: restart it.
+    if s.bool_or("start-pipewire", true) && xdg::which("pipewire").is_some() && !procs.iter().any(|p| p.1 == "pulseaudio") {
+        handled.extend(AUDIO);
+        let ours = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+        let running: Vec<u32> = procs.iter().filter(|p| p.1 == "pipewire").map(|p| p.0).collect();
+        let current = running.iter().any(|pid| proc_env(*pid, "DBUS_SESSION_BUS_ADDRESS").unwrap_or_default() == ours);
+        let stale = !running.is_empty() && !current && running.iter().all(|pid| proc_env(*pid, "DBUS_SESSION_BUS_ADDRESS").map(|a| !bus_alive(&a)).unwrap_or(false));
+        if running.is_empty() || stale {
+            std::thread::spawn(move || {
+                if stale {
+                    for p in own_processes().iter().filter(|p| AUDIO.contains(&p.1.as_str())) {
+                        unsafe { libc::kill(p.0 as i32, libc::SIGTERM) };
+                    }
+                    for _ in 0..20 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if !own_processes().iter().any(|p| AUDIO.contains(&p.1.as_str())) {
+                            break;
+                        }
+                    }
+                }
+                let _ = xdg::spawn(&["pipewire".into()], None);
+                // Without PipeWire starting them itself, start the session
+                // manager and the PulseAudio server too.
+                std::thread::sleep(Duration::from_millis(500));
+                for prog in ["wireplumber", "pipewire-pulse"] {
+                    if xdg::which(prog).is_some() && !pipewire_config_runs(prog) && !own_processes().iter().any(|p| p.1 == prog) {
+                        let _ = xdg::spawn(&[prog.into()], None);
+                    }
+                }
+            });
+        }
+    }
+    // Password agent, so apps can ask for an administrator's password.
+    if s.bool_or("start-polkit-agent", true) {
+        if !procs.iter().any(|p| POLKIT_AGENTS.iter().any(|a| a.0 == p.1)) {
+            if let Some(path) = POLKIT_AGENTS.iter().flat_map(|a| a.1.iter()).find(|p| std::path::Path::new(p).exists()) {
+                let _ = xdg::spawn(&[path.to_string()], None);
+            }
+        }
+        handled.extend(POLKIT_AGENTS.iter().flat_map(|a| a.1.iter().copied()));
+    }
+    handled
+}
+
+fn autostart(handled: &[&str]) {
     let home = platinum::theme::home();
     let mut seen = std::collections::HashSet::new();
     let mut dirs = vec![std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("autostart")];
@@ -141,6 +245,11 @@ fn autostart() {
                 let prog = de.exec_program();
                 let compositor = ["picom", "compton", "xcompmgr", "fastcompmgr"].iter().any(|c| prog.ends_with(c));
                 if compositor && !platinum::Settings::load().bool_or("allow-compositor", false) {
+                    continue;
+                }
+                // PipeWire and the password agent are started above.
+                let base = prog.rsplit('/').next().unwrap_or(&prog);
+                if handled.iter().any(|h| *h == prog || *h == base) {
                     continue;
                 }
                 if de_ok {
@@ -238,7 +347,8 @@ pub fn run() {
         p.starts.push(Instant::now());
     }
     std::thread::sleep(Duration::from_millis(300));
-    autostart();
+    let services = start_services();
+    autostart(&services);
     crate::extensions::signal_started();
     loop {
         std::thread::sleep(Duration::from_millis(500));
