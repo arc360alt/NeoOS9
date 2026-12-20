@@ -32,7 +32,7 @@ mod wm;
 
 fn usage() {
     eprintln!(
-        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n  update        check for and build a new version now (Software Update)\n  restart-desktop  run a newly installed version without logging out\n\n  apps: scribe browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
+        "NeoOS 9 {}\n\nusage: neoos9 <command> [args]\n\n  session       start the whole desktop (for display managers)\n  wm            the window manager\n  menubar       the menu bar\n  seeker [dir]  the desktop and file browser\n  open <path>   open a file or folder\n  admin <dir>   open a folder as administrator (asks for your password)\n  screenshot [--full]  take a screenshot (Super+Shift+S)\n  notifyd       the notification server\n  update        check for and build a new version now (Software Update)\n  restart-desktop  run a newly installed version without logging out\n\n  apps: scribe easel [files] browser [url] terminal [dir] [-e cmd] media [files] calculator notepad stickies puzzle keycaps clock launcher sysinfo about\n  panel <appearance|datetime|general|keyboard|mouse|monitors|sound|energy|startup|network|menu|controlstrip|defaultapps>\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -76,6 +76,7 @@ fn main() {
         "screenshot" => screenshot::run(rest),
         "screenrec" => screenshot::run_record(rest),
         "scribe" => apps::scribe::run(rest),
+        "easel" | "paint" => apps::easel::run(rest),
         "calculator" => apps::calculator::run(),
         "sherlock" => apps::sherlock::run(rest),
         "archive" => apps::archive::run(rest),

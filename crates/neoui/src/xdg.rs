@@ -555,8 +555,12 @@ pub fn write_default_apps() {
             own.entry(cmd).or_default().extend(r.mimes.iter().copied());
         }
     }
-    for (cmd, name, cats) in [("terminal", "NeoOS Terminal", "System;TerminalEmulator;"), ("seeker", "Seeker", "System;FileManager;"), ("scribe", "Scribe", "Utility;TextEditor;"), ("media", "Media Player", "AudioVideo;Player;Viewer;"), ("browser", "Voyager", "Network;WebBrowser;")] {
-        let mimes = own.get(cmd).map(|m| m.join(";") + ";").unwrap_or_default();
+    for (cmd, name, cats) in [("terminal", "NeoOS Terminal", "System;TerminalEmulator;"), ("seeker", "Seeker", "System;FileManager;"), ("scribe", "Scribe", "Utility;TextEditor;"), ("easel", "Easel", "Graphics;2DGraphics;RasterGraphics;"), ("media", "Media Player", "AudioVideo;Player;Viewer;"), ("browser", "Voyager", "Network;WebBrowser;")] {
+        let mimes = match cmd {
+            // Not a default for anything; listed so it can be chosen.
+            "easel" => "image/png;image/jpeg;image/bmp;image/gif;".to_string(),
+            _ => own.get(cmd).map(|m| m.join(";") + ";").unwrap_or_default(),
+        };
         let run = if cmd == "seeker" { "open".to_string() } else { cmd.to_string() };
         let field = if cmd == "browser" { "%U" } else { "%F" };
         let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=\"{exe}\" {run} {field}\nIcon=applications-accessories\nCategories={cats}\nMimeType={mimes}\nOnlyShowIn=NeoOS9;\nNoDisplay=true\n");

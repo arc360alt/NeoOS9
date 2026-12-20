@@ -7,6 +7,7 @@ pub mod calculator;
 pub mod calendar;
 pub mod clock;
 pub mod diskutil;
+pub mod easel;
 pub mod keycaps;
 pub mod launcher;
 pub mod markdown;

@@ -22,6 +22,7 @@ pub struct Builtin {
 pub const BUILTINS: &[Builtin] = &[
     Builtin { id: "seeker", name: "Seeker", icon: "neo-logo", kind: Kind::App, about: "Browse your disks, folders and files." },
     Builtin { id: "scribe", name: "Scribe", icon: "doc-text", kind: Kind::App, about: "A simple text editor." },
+    Builtin { id: "easel", name: "Easel", icon: "app-easel", kind: Kind::App, about: "Paint pictures pixel by pixel: brushes, patterns, shapes and text." },
     Builtin { id: "terminal", name: "Terminal", icon: "app-terminal", kind: Kind::App, about: "Your shell, in a NeoOS window." },
     Builtin { id: "media", name: "Media Player", icon: "app-media", kind: Kind::App, about: "Play movies and sound, and look at pictures." },
     Builtin { id: "browser", name: "Voyager", icon: "internet-location", kind: Kind::App, about: "Browse the web." },

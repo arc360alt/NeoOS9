@@ -179,6 +179,8 @@ pub struct Cx {
     /// The clipboard holds a password.
     pub(crate) clip_secret: bool,
     pub(crate) clip_text: Option<String>,
+    /// A picture on the clipboard (PNG bytes), offered as image/png.
+    pub(crate) clip_png: Option<Vec<u8>>,
     pub(crate) modal: Option<WinId>,
     pub(crate) timed: Vec<(Instant, WinId)>,
 }
@@ -477,6 +479,19 @@ impl Cx {
 
     fn take_clipboard(&mut self, text: &str) {
         self.clip_text = Some(text.to_string());
+        self.clip_png = None;
+        self.own_clipboard();
+    }
+
+    /// Copy a picture (PNG bytes), offered to other programs as image/png.
+    pub fn set_clipboard_image(&mut self, png: Vec<u8>) {
+        self.clip_secret = false;
+        self.clip_text = None;
+        self.clip_png = Some(png);
+        self.own_clipboard();
+    }
+
+    fn own_clipboard(&mut self) {
         let a = self.x.atoms.CLIPBOARD;
         let _ = self.x.conn.set_selection_owner(self.clip_win, a, x11rb::CURRENT_TIME);
         let _ = self.x.conn.set_selection_owner(self.clip_win, AtomEnum::PRIMARY.into(), x11rb::CURRENT_TIME);
@@ -517,6 +532,58 @@ impl Cx {
             }
         }
         String::new()
+    }
+
+    /// The picture on the clipboard as PNG bytes, if there is one.
+    pub fn clipboard_image(&mut self) -> Option<Vec<u8>> {
+        let a = self.x.atoms.clone();
+        let owner = self.x.conn.get_selection_owner(a.CLIPBOARD).ok().and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0);
+        if owner == self.clip_win {
+            return self.clip_png.clone();
+        }
+        if owner == 0 {
+            return None;
+        }
+        let png = self.x.conn.intern_atom(false, b"image/png").ok()?.reply().ok()?.atom;
+        let _ = self.x.conn.delete_property(self.clip_win, a._NEOOS9_CLIP);
+        let _ = self.x.conn.convert_selection(self.clip_win, a.CLIPBOARD, png, a._NEOOS9_CLIP, x11rb::CURRENT_TIME);
+        self.x.flush();
+        let mut deadline = Instant::now() + Duration::from_millis(1500);
+        // Large pictures come in pieces (the INCR protocol): each piece is
+        // a new value of the property, and an empty one ends it.
+        let mut incr: Option<Vec<u8>> = None;
+        while Instant::now() < deadline {
+            self.x.wait(20);
+            while let Ok(Some(ev)) = self.x.conn.poll_for_event() {
+                match &ev {
+                    Event::SelectionNotify(e) if e.requestor == self.clip_win && incr.is_none() => {
+                        if e.property == x11rb::NONE {
+                            return None;
+                        }
+                        let r = self.x.conn.get_property(true, self.clip_win, a._NEOOS9_CLIP, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+                        if r.type_ == a.INCR {
+                            incr = Some(vec![]);
+                            self.x.flush();
+                            continue;
+                        }
+                        return (!r.value.is_empty()).then_some(r.value);
+                    }
+                    Event::PropertyNotify(e) if incr.is_some() && e.window == self.clip_win && e.atom == a._NEOOS9_CLIP && e.state == Property::NEW_VALUE => {
+                        let r = self.x.conn.get_property(true, self.clip_win, a._NEOOS9_CLIP, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()?;
+                        self.x.flush();
+                        if r.value.is_empty() {
+                            return incr.filter(|v| !v.is_empty());
+                        }
+                        incr.as_mut().unwrap().extend_from_slice(&r.value);
+                        deadline = Instant::now() + Duration::from_millis(1500);
+                        continue;
+                    }
+                    _ => {}
+                }
+                self.x.pending.borrow_mut().push_back(ev);
+            }
+        }
+        None
     }
 
     // ---- menus and drags --------------------------------------------------
@@ -774,6 +841,7 @@ pub fn run<A: App>(name: &str, class: &str, icon: Option<Image>, init: impl FnOn
         clip_win,
         clip_secret: false,
         clip_text: None,
+        clip_png: None,
         modal: None,
         timed: vec![],
     };
@@ -1180,6 +1248,7 @@ impl<A: App> Runtime<A> {
             Event::SelectionClear(e) => {
                 if e.owner == self.cx.clip_win && e.selection == self.cx.x.atoms.CLIPBOARD {
                     self.cx.clip_text = None;
+                    self.cx.clip_png = None;
                 }
             }
             Event::MappingNotify(_) => {
@@ -1254,6 +1323,31 @@ impl<A: App> Runtime<A> {
             prop = e.target;
         }
         let text = self.cx.clip_text.clone();
+        let png = self.cx.clip_png.clone();
+        let png_atom = if png.is_some() { x.conn.intern_atom(false, b"image/png").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0) } else { 0 };
+        if let Some(bytes) = png.filter(|_| png_atom != 0) {
+            let ok = if e.target == a.TARGETS {
+                let _ = x.conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &[a.TARGETS, png_atom]);
+                true
+            } else if e.target == png_atom {
+                // Too big for one request: refuse rather than fail midway.
+                bytes.len() + 64 < { use x11rb::connection::RequestConnection; x.conn.maximum_request_bytes() } && x.conn.change_property8(PropMode::REPLACE, e.requestor, prop, png_atom, &bytes).is_ok()
+            } else {
+                false
+            };
+            let ev = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: e.time,
+                requestor: e.requestor,
+                selection: e.selection,
+                target: e.target,
+                property: if ok { prop } else { x11rb::NONE },
+            };
+            let _ = x.conn.send_event(false, e.requestor, EventMask::NO_EVENT, ev);
+            x.flush();
+            return;
+        }
         // A password: say so (the KDE convention clipboard managers follow).
         let hint = if self.cx.clip_secret { x.conn.intern_atom(false, b"x-kde-passwordManagerHint").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0) } else { 0 };
         let ok = match text {
