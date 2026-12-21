@@ -333,7 +333,12 @@ pub fn run_splash() {
     let _ = x.conn.map_window(win);
     x.flush();
     // The desktop as it will look: pattern and desktop picture.
-    let backdrop = crate::login::desktop_picture(&s, w, h);
+    // Each display shows its own desktop; the box sits on the main display.
+    let mons: Vec<Rect> = x.monitors().iter().map(|m| Rect::new(m.x / scale, m.y / scale, m.w / scale, m.h / scale)).collect();
+    let backdrop = crate::login::desktop_screens(&s, w, h, &mons);
+    let pm = x.primary_monitor();
+    let main = Rect::new(pm.x / scale, pm.y / scale, pm.w / scale, pm.h / scale).intersect(&Rect::new(0, 0, w, h));
+    let main = if main.is_empty() { Rect::new(0, 0, w, h) } else { main };
     let icons = splash_icons();
     let logo = icons::logo(64);
     let t0 = std::time::Instant::now();
@@ -361,7 +366,7 @@ pub fn run_splash() {
         let mut c = platinum::Canvas::new(w, h);
         c.image(&backdrop, 0, 0);
         let (bw, bh) = (380, 200);
-        let b = Rect::new((w - bw) / 2, (h - bh) / 2 - 30, bw, bh);
+        let b = Rect::new(main.x + (main.w - bw) / 2, main.y + (main.h - bh) / 2 - 30, bw, bh);
         c.fill(b.offset(2, 2), gray(3));
         c.fill(b, gray(0xD));
         c.outline(b, BLACK);
@@ -374,10 +379,10 @@ pub fn run_splash() {
         font::views().draw(&mut c, b.x + 28, b.y + 140, if done_at.is_some() { "Ready" } else { "Starting Up…" }, BLACK);
         widgets::progress(&mut c, b.x + 28, b.y + 150, bw - 56, frac, &s.accent());
         // Extensions along the bottom, left to right, wrapping upwards.
-        let per_row = ((w - 16) / 40).max(1) as usize;
+        let per_row = ((main.w - 16) / 40).max(1) as usize;
         for (i, ic) in icons.iter().take(shown).enumerate() {
             let (col, row) = ((i % per_row) as i32, (i / per_row) as i32);
-            c.image(ic, 8 + col * 40, h - 42 - row * 40);
+            c.image(ic, main.x + 8 + col * 40, main.bottom() - 42 - row * 40);
         }
         x.put_canvas(win, &c, Rect::new(0, 0, w, h), scale);
         let _ = x.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));

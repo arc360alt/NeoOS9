@@ -601,6 +601,10 @@ struct Drag {
 
 // ---- persistence --------------------------------------------------------------
 
+/// In a folder's saved icon positions: its icons were placed by hand, so it
+/// is no longer kept in sort order (choosing a sort order again clears it).
+const MOVED: &str = "::moved";
+
 fn state_path() -> PathBuf {
     platinum::theme::config_dir().join("seeker-windows")
 }
@@ -1375,6 +1379,9 @@ impl Seeker {
             // Rearrange icons within the window.
             let f = &mut self.folders[ti];
             if f.view == View::Icons {
+                if !f.desktop {
+                    f.pos.insert(MOVED.into(), (0, 0));
+                }
                 let (dx, dy) = (lx - press.0, ly - press.1);
                 for k in &keys {
                     if let Some(&(x, y)) = f.layout_pos(k) {
@@ -1395,6 +1402,9 @@ impl Seeker {
         {
             let f = &mut self.folders[ti];
             let (sx, sy) = f.scroll;
+            if !f.desktop && f.view == View::Icons {
+                f.pos.insert(MOVED.into(), (0, 0));
+            }
             for (k, p) in paths.iter().enumerate() {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 f.pos.insert(name, (lx + sx - CELL_W / 2 + k as i32 * 12, ly + sy - 20 + k as i32 * 12));
@@ -1840,13 +1850,18 @@ impl Seeker {
     fn desktop_bg(&mut self, cx: &Cx, w: i32, h: i32) {
         let s = &cx.settings;
         let key = format!("{}|{}|{}", s.pattern_id(), s.wallpaper().map(|p| p.display().to_string()).unwrap_or_default(), s.wallpaper_mode());
+        // Each display gets the picture to itself.
+        let sc = s.scale();
+        let mons: Vec<Rect> = cx.x.monitors().iter().map(|m| Rect::new(m.x / sc, m.y / sc, m.w / sc, m.h / sc)).collect();
+        let layout = mons.iter().map(|m| format!("{},{},{},{}", m.x, m.y, m.w, m.h)).collect::<Vec<_>>().join(";");
+        let full_key = format!("{key}|{layout}");
         let stale = match &self.bg {
-            Some((k, bw, bh, _)) => *k != key || *bw != w || *bh != h,
+            Some((k, bw, bh, _)) => *k != full_key || *bw != w || *bh != h,
             None => true,
         };
         if stale {
-            let changed = self.bg.as_ref().map(|b| b.0 != key).unwrap_or(true);
-            self.bg = Some((key, w, h, crate::login::desktop_picture(s, w, h)));
+            let changed = self.bg.as_ref().map(|b| !b.0.starts_with(&format!("{key}|"))).unwrap_or(true);
+            self.bg = Some((full_key, w, h, crate::login::desktop_screens(s, w, h, &mons)));
             // The login screen shows the same desktop.
             if changed {
                 std::thread::spawn(crate::login::sync_desktop_now);
@@ -1921,6 +1936,15 @@ impl Folder {
     }
 
     fn layout(&mut self, cw: i32, ch: i32) {
+        // A folder window keeps its icons in sort order (Keep Arranged)
+        // until one is moved by hand: new items don't just go at the end.
+        if !self.desktop && !self.pos.contains_key(MOVED) {
+            let want: HashMap<String, (i32, i32)> = self.items.iter().enumerate().map(|(n, it)| (it.key.clone(), self.slot(n as i32, cw, ch))).collect();
+            if want != self.pos {
+                self.pos = want;
+            }
+            return;
+        }
         // Assign positions to items without one, in the first free slots.
         let mut used: Vec<(i32, i32)> = self.items.iter().filter_map(|i| self.pos.get(&i.key).copied()).collect();
         let mut n = 0;

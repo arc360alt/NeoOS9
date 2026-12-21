@@ -93,6 +93,30 @@ impl X {
         self.root_size.set(None);
     }
 
+    /// Every display, in physical pixels (the whole screen if RandR has none).
+    pub fn monitors(&self) -> Vec<platinum::Rect> {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        // For testing nested sessions: "x,y,w,h;x,y,w,h" (the first is the main one).
+        if let Ok(f) = std::env::var("NEOOS9_MONITORS") {
+            let v: Vec<platinum::Rect> = f.split(';').filter_map(|m| {
+                let n: Vec<i32> = m.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                (n.len() == 4).then(|| platinum::Rect::new(n[0], n[1], n[2], n[3]))
+            }).collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        // The main display first.
+        let mut ms = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()).map(|m| m.monitors).unwrap_or_default();
+        ms.sort_by_key(|m| !m.primary);
+        let mut v: Vec<platinum::Rect> = ms.iter().map(|p| platinum::Rect::new(p.x as i32, p.y as i32, p.width as i32, p.height as i32)).collect();
+        if v.is_empty() {
+            let (sw, sh) = self.screen_size();
+            v.push(platinum::Rect::new(0, 0, sw, sh));
+        }
+        v
+    }
+
     pub fn primary_monitor(&self) -> platinum::Rect {
         use x11rb::protocol::randr::ConnectionExt as _;
         if let Some((t, r)) = self.primary.get() {
@@ -102,7 +126,9 @@ impl X {
         }
         let (sw, sh) = self.screen_size();
         let mut r = platinum::Rect::new(0, 0, sw, sh);
-        if let Some(m) = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()) {
+        if std::env::var_os("NEOOS9_MONITORS").is_some() {
+            r = self.monitors()[0];
+        } else if let Some(m) = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()) {
             if let Some(p) = m.monitors.iter().find(|m| m.primary).or_else(|| m.monitors.first()) {
                 r = platinum::Rect::new(p.x as i32, p.y as i32, p.width as i32, p.height as i32);
             }

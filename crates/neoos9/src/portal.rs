@@ -270,5 +270,5 @@ pub fn setup() {
     if std::env::var_os("GTK_USE_PORTAL").is_none() && platinum::Settings::load().bool_or("own-file-chooser", true) {
         std::env::set_var("GTK_USE_PORTAL", "1");
     }
-    let _ = std::process::Command::new("dbus-update-activation-environment").args(["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "GTK_USE_PORTAL"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    let _ = std::process::Command::new("dbus-update-activation-environment").args(["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "GTK_USE_PORTAL", "SSH_AUTH_SOCK"].iter().filter(|v| std::env::var_os(v).is_some())).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }

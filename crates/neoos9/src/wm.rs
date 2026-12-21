@@ -68,9 +68,42 @@ struct Client {
     min: (i32, i32),
     max: (i32, i32),
     ignore_unmaps: u32,
-    strut: [u32; 4],
+    /// _NET_WM_STRUT_PARTIAL: left, right, top, bottom, then each one's start/end.
+    strut: [u32; 12],
+    /// The frame edges the pointer is over (for its resize cursor).
+    hover_edges: u8,
     pressed: Part,
     canvas: Canvas,
+}
+
+const EDGE_L: u8 = 1;
+const EDGE_R: u8 = 2;
+const EDGE_T: u8 = 4;
+const EDGE_B: u8 = 8;
+
+/// _NET_WM_MOVERESIZE directions 0–7 (top-left clockwise to left) as edges.
+fn moveresize_edges(dir: u32) -> u8 {
+    match dir {
+        0 => EDGE_T | EDGE_L,
+        1 => EDGE_T,
+        2 => EDGE_T | EDGE_R,
+        3 => EDGE_R,
+        4 => EDGE_B | EDGE_R,
+        5 => EDGE_B,
+        6 => EDGE_B | EDGE_L,
+        _ => EDGE_L,
+    }
+}
+
+fn edge_cursor(edges: u8) -> platinum::cursors::Shape {
+    use platinum::cursors::Shape;
+    match edges {
+        e if e == EDGE_T | EDGE_L || e == EDGE_B | EDGE_R => Shape::Nwse,
+        e if e == EDGE_T | EDGE_R || e == EDGE_B | EDGE_L => Shape::Nesw,
+        EDGE_L | EDGE_R => Shape::HResize,
+        EDGE_T | EDGE_B => Shape::VResize,
+        _ => Shape::Arrow,
+    }
 }
 
 enum Drag {
@@ -78,7 +111,8 @@ enum Drag {
     /// `snap`: the half (or whole) of the screen the window will fill when
     /// dropped at a screen edge, shown as an outline.
     Move { win: Window, dx: i32, dy: i32, start: (i32, i32), moved: bool, outline: Option<Rect>, snap: Option<Rect> },
-    Resize { win: Window, ox: i32, oy: i32, w0: i32, h0: i32, left: bool, outline: Option<Rect> },
+    /// `edges`: which sides move (`EDGE_*`); `g0` the frame position and client size at the start.
+    Resize { win: Window, ox: i32, oy: i32, g0: (i32, i32, i32, i32), edges: u8, outline: Option<Rect> },
     Box { win: Window, part: Part },
 }
 
@@ -256,6 +290,17 @@ impl Wm {
         self.x.set_cardinals(self.x.root, a._NET_DESKTOP_GEOMETRY, &[w as u32, h as u32]);
         let wa = self.workarea();
         self.x.set_cardinals(self.x.root, a._NET_WORKAREA, &[wa.x as u32, wa.y as u32, wa.w as u32, wa.h as u32]);
+        // Each display's own work area, for GTK and Firefox (which place and
+        // size windows by it).
+        let per: Vec<u32> = self.monitors.iter().flat_map(|m| {
+            let r = self.workarea_on(*m);
+            [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
+        }).collect();
+        for d in 0..self.ndesks.max(1) {
+            if let Some(atom) = self.x.conn.intern_atom(false, format!("_GTK_WORKAREAS_D{d}").as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom) {
+                self.x.set_cardinals(self.x.root, atom, &per);
+            }
+        }
     }
 
     fn update_monitors(&mut self) {
@@ -264,11 +309,7 @@ impl Wm {
             std::thread::spawn(crate::session::apply_tear_free);
         }
         self.monitors.clear();
-        if let Some(r) = self.x.conn.randr_get_monitors(self.x.root, true).ok().and_then(|c| c.reply().ok()) {
-            for m in r.monitors {
-                self.monitors.push(Rect::new(m.x as i32, m.y as i32, m.width as i32, m.height as i32));
-            }
-        }
+        self.monitors = self.x.monitors();
         if self.monitors.is_empty() {
             self.monitors.push(Rect::new(0, 0, self.screen.0, self.screen.1));
         }
@@ -276,6 +317,54 @@ impl Wm {
 
     fn monitor_at(&self, x: i32, y: i32) -> Rect {
         self.monitors.iter().copied().find(|m| m.contains(x, y)).unwrap_or(self.monitors[0])
+    }
+
+    fn read_strut(&self, w: Window) -> [u32; 12] {
+        let a = atoms(self);
+        let p = self.x.get_prop_u32s(w, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL);
+        if p.len() >= 12 {
+            let mut st = [0; 12];
+            st.copy_from_slice(&p[..12]);
+            return st;
+        }
+        let st = self.x.get_prop_u32s(w, a._NET_WM_STRUT, AtomEnum::CARDINAL);
+        if st.len() < 4 {
+            return [0; 12];
+        }
+        // A plain strut reserves the whole length of its edge.
+        [st[0], st[1], st[2], st[3], 0, u32::MAX, 0, u32::MAX, 0, u32::MAX, 0, u32::MAX]
+    }
+
+    /// Display `m` minus the docks' struts that reach it (the menu bar sits
+    /// on one display; the others keep their whole height).
+    fn workarea_on(&self, m: Rect) -> Rect {
+        let (sw, sh) = self.screen;
+        let (mut x0, mut y0, mut x1, mut y1) = (m.x, m.y, m.right(), m.bottom());
+        let over = |a: u32, b: u32, lo: i32, hi: i32| (a as i64) < hi as i64 && (b as i64) >= lo as i64;
+        for c in self.clients.values() {
+            let st = &c.strut;
+            if st[0] > 0 && over(st[4], st[5], m.y, m.bottom()) && (st[0] as i32) > m.x {
+                x0 = x0.max(st[0] as i32);
+            }
+            if st[1] > 0 && over(st[6], st[7], m.y, m.bottom()) && sw - (st[1] as i32) < m.right() {
+                x1 = x1.min(sw - st[1] as i32);
+            }
+            if st[2] > 0 && over(st[8], st[9], m.x, m.right()) && (st[2] as i32) > m.y {
+                y0 = y0.max(st[2] as i32);
+            }
+            if st[3] > 0 && over(st[10], st[11], m.x, m.right()) && sh - (st[3] as i32) < m.bottom() {
+                y1 = y1.min(sh - st[3] as i32);
+            }
+        }
+        if x1 - x0 < 100 || y1 - y0 < 100 {
+            return m;
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// The work area of the display holding (x, y).
+    fn workarea_at(&self, x: i32, y: i32) -> Rect {
+        self.workarea_on(self.monitor_at(x, y))
     }
 
     /// The screen minus docks' struts.
@@ -609,9 +698,7 @@ impl Wm {
         c.modal = states.contains(&a._NET_WM_STATE_MODAL);
         c.above = states.contains(&a._NET_WM_STATE_ABOVE);
         c.below = states.contains(&a._NET_WM_STATE_BELOW);
-        let st = self.x.get_prop_u32s(w, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL);
-        let st = if st.len() >= 4 { st } else { self.x.get_prop_u32s(w, a._NET_WM_STRUT, AtomEnum::CARDINAL) };
-        c.strut = if st.len() >= 4 { [st[0], st[1], st[2], st[3]] } else { [0; 4] };
+        c.strut = self.read_strut(w);
     }
 
     fn read_title(&self, w: Window) -> String {
@@ -686,7 +773,8 @@ impl Wm {
             min: (1, 1),
             max: (i32::MAX, i32::MAX),
             ignore_unmaps: 0,
-            strut: [0; 4],
+            strut: [0; 12],
+            hover_edges: 0,
             pressed: Part::None,
             canvas: Canvas::new(1, 1),
         };
@@ -698,7 +786,8 @@ impl Wm {
 
         // Placement.
         let (l, r, t, b) = self.margins(&c);
-        let wa = self.workarea();
+        let ptr = self.x.query_pointer();
+        let mut wa = self.workarea_at(ptr.0, ptr.1);
         match c.ty {
             Ty::Desktop => {
                 c.x = 0;
@@ -728,7 +817,7 @@ impl Wm {
                     c.x = geo.x as i32 - l;
                     c.y = geo.y as i32 - t;
                 } else if c.ty == Ty::Dialog {
-                    let m = self.monitor_at(self.x.query_pointer().0, self.x.query_pointer().1);
+                    let m = self.monitor_at(ptr.0, ptr.1);
                     c.x = m.x + (m.w - fw) / 2;
                     c.y = m.y + ((m.h - fh) / 3).max(wa.y);
                 } else {
@@ -738,7 +827,8 @@ impl Wm {
                     c.x = wa.x + 96 * s + (n % 8) * step;
                     c.y = wa.y + 32 * s + (n % 8) * step;
                 }
-                // Keep the title bar on screen and below the menu bar.
+                // Keep the title bar on its display and below the menu bar.
+                wa = self.workarea_at(c.x + fw / 2, c.y + t.max(fh / 2).min(fh));
                 let fw2 = fw.min(wa.w);
                 if c.w + l + r > wa.w {
                     c.w = (wa.w - l - r).max(c.min.0.min(wa.w));
@@ -775,7 +865,7 @@ impl Wm {
                 WindowClass::INPUT_OUTPUT,
                 self.x.visual,
                 &CreateWindowAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::EXPOSURE)
+                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::EXPOSURE | EventMask::POINTER_MOTION)
                     .background_pixel(0xCCCCCC)
                     .cursor(self.cursor),
             );
@@ -824,7 +914,7 @@ impl Wm {
             self.grab_buttons(w, false);
         }
         self.x.set_atoms(w, a._NET_WM_ALLOWED_ACTIONS, &[a._NET_WM_ACTION_MOVE, a._NET_WM_ACTION_RESIZE, a._NET_WM_ACTION_CLOSE, a._NET_WM_ACTION_SHADE, a._NET_WM_ACTION_FULLSCREEN, a._NET_WM_ACTION_MAXIMIZE_HORZ, a._NET_WM_ACTION_MAXIMIZE_VERT]);
-        let strut = c.strut != [0; 4];
+        let strut = c.strut[..4] != [0; 4];
         let ty = c.ty;
         // The desktop showing (a dialog: its window's; after a restart: the
         // one it was on).
@@ -874,7 +964,7 @@ impl Wm {
         }
         self.stack.retain(|&x| x != w);
         self.history.retain(|&x| x != w);
-        if c.strut != [0; 4] {
+        if c.strut[..4] != [0; 4] {
             self.update_root_geometry();
         }
         self.update_client_list();
@@ -1281,11 +1371,11 @@ impl Wm {
     }
 
     fn toggle_zoom(&mut self, w: Window) {
-        let wa = self.workarea();
         let mon = match self.clients.get(&w) {
             Some(c) => self.monitor_at(c.x + c.w / 2, c.y + c.h / 2),
             None => return,
         };
+        let wa = self.workarea_on(mon);
         let margins = self.clients.get(&w).map(|c| self.margins(c));
         let Some(c) = self.clients.get_mut(&w) else { return };
         let (l, r, t, b) = margins.unwrap();
@@ -1404,7 +1494,7 @@ impl Wm {
             return None;
         }
         let mon = self.monitor_at(rx, ry);
-        let wa = self.workarea();
+        let wa = self.workarea_on(mon);
         let area = mon.intersect(&wa);
         let area = if area.is_empty() { mon } else { area };
         let edge = 2 * self.s;
@@ -1572,8 +1662,74 @@ impl Wm {
     }
 
     fn grab_pointer(&self) {
+        self.grab_pointer_with(self.cursor);
+    }
+
+    fn grab_pointer_with(&self, cursor: Cursor) {
         let mask = EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS;
-        let _ = self.x.conn.grab_pointer(false, self.x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, self.cursor, x11rb::CURRENT_TIME);
+        let _ = self.x.conn.grab_pointer(false, self.x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, cursor, x11rb::CURRENT_TIME);
+    }
+
+    fn resizable(c: &Client) -> bool {
+        !c.fullscreen && !c.collapsed && matches!(c.ty, Ty::Normal | Ty::Dialog | Ty::Utility) && (c.max.0 > c.min.0 || c.max.1 > c.min.1)
+    }
+
+    /// The frame edges at frame point (lx, ly) (unscaled), for resizing by
+    /// any side or corner.
+    fn frame_edges(&self, c: &Client, lx: i32, ly: i32) -> u8 {
+        if !c.decorated || !Self::resizable(c) || c.style == Style::Alert {
+            return 0;
+        }
+        let st = self.frame_state(c);
+        let (w, h) = (st.w, frame::frame_height(&st));
+        let m = frame::margins(c.style);
+        let corner = 16;
+        let mut e = 0;
+        if ly >= m.top || ly >= h - corner {
+            if lx < m.left {
+                e |= EDGE_L;
+            }
+            if lx >= w - m.right {
+                e |= EDGE_R;
+            }
+        }
+        if ly >= h - m.bottom {
+            e |= EDGE_B;
+        }
+        if ly < 3 {
+            e |= EDGE_T;
+        }
+        if e & (EDGE_B | EDGE_T) != 0 && e & (EDGE_L | EDGE_R) == 0 {
+            if lx < corner {
+                e |= EDGE_L;
+            } else if lx >= w - corner {
+                e |= EDGE_R;
+            }
+        }
+        if e & (EDGE_L | EDGE_R) != 0 && e & (EDGE_B | EDGE_T) == 0 {
+            if ly >= h - corner {
+                e |= EDGE_B;
+            } else if ly < corner.min(m.top) {
+                e |= EDGE_T;
+            }
+        }
+        e
+    }
+
+    /// The pointer moved over a frame: show a resize cursor on its edges.
+    fn hover_frame(&mut self, frame: Window, ex: i32, ey: i32) {
+        let Some(&w) = self.frames.get(&frame) else { return };
+        let Some(c) = self.clients.get(&w) else { return };
+        if c.frame != frame {
+            return;
+        }
+        let e = self.frame_edges(c, ex / self.s, ey / self.s);
+        if e != c.hover_edges {
+            let cur = if e == 0 { self.cursor } else { self.x.cursor(edge_cursor(e), self.settings.scale()) };
+            let _ = self.x.conn.change_window_attributes(frame, &ChangeWindowAttributesAux::new().cursor(cur));
+            self.clients.get_mut(&w).unwrap().hover_edges = e;
+            self.x.flush();
+        }
     }
 
     fn xor_outline(&self, r: Rect) {
@@ -1587,13 +1743,36 @@ impl Wm {
         self.grab_pointer();
     }
 
-    fn start_resize(&mut self, w: Window, rx: i32, ry: i32, left: bool) {
+    fn start_resize(&mut self, w: Window, rx: i32, ry: i32, edges: u8) {
         let Some(c) = self.clients.get(&w) else { return };
-        if c.fullscreen {
+        if c.fullscreen || edges == 0 {
             return;
         }
-        self.drag = Drag::Resize { win: w, ox: rx, oy: ry, w0: c.w, h0: c.h, left, outline: None };
-        self.grab_pointer();
+        self.drag = Drag::Resize { win: w, ox: rx, oy: ry, g0: (c.x, c.y, c.w, c.h), edges, outline: None };
+        self.grab_pointer_with(self.x.cursor(edge_cursor(edges), self.settings.scale()));
+    }
+
+    /// Alt-right-drag: resize from the corner (or side) nearest the pointer.
+    fn nearest_edges(&self, w: Window, rx: i32, ry: i32) -> u8 {
+        let Some(c) = self.clients.get(&w) else { return 0 };
+        let (fw, fh) = self.frame_size(c);
+        let (px, py) = (rx - c.x, ry - c.y);
+        let mut e = 0;
+        if px < fw / 3 {
+            e |= EDGE_L;
+        } else if px >= fw * 2 / 3 {
+            e |= EDGE_R;
+        }
+        if py < fh / 3 {
+            e |= EDGE_T;
+        } else if py >= fh * 2 / 3 {
+            e |= EDGE_B;
+        }
+        if e == 0 {
+            EDGE_B | EDGE_R
+        } else {
+            e
+        }
     }
 
     fn button_press(&mut self, e: ButtonPressEvent) {
@@ -1602,11 +1781,18 @@ impl Wm {
         if let Some(c) = self.clients.get(&e.event) {
             let w = c.win;
             let alt = u16::from(e.state) & 8 != 0;
-            if alt && self.focused == Some(w) && c.ty != Ty::Desktop {
+            if alt && (e.detail == 1 || e.detail == 3) && c.ty != Ty::Desktop && !c.fullscreen {
+                // Alt-drag moves, Alt-right-drag resizes, focused or not.
+                if self.focused != Some(w) {
+                    let _ = self.x.conn.allow_events(Allow::ASYNC_POINTER, x11rb::CURRENT_TIME);
+                    self.focus(Some(w), true);
+                }
+                let (rx, ry) = (e.root_x as i32, e.root_y as i32);
                 if e.detail == 1 {
-                    self.start_move(w, e.root_x as i32, e.root_y as i32);
-                } else if e.detail == 3 {
-                    self.start_resize(w, e.root_x as i32, e.root_y as i32, false);
+                    self.start_move(w, rx, ry);
+                } else {
+                    let edges = self.nearest_edges(w, rx, ry);
+                    self.start_resize(w, rx, ry, edges);
                 }
                 return;
             }
@@ -1631,6 +1817,7 @@ impl Wm {
             let st = self.frame_state(c);
             frame::hit(&st, lx, ly)
         };
+        let edges = if is_grow { 0 } else { self.frame_edges(&self.clients[&w], lx, ly) };
         if e.detail != 1 {
             if e.detail == 3 && part == Part::Drag {
                 // Right-click the title bar: send it behind (Mac: ⌘-drag).
@@ -1651,6 +1838,7 @@ impl Wm {
         let double = self.last_click.1 == w && now - self.last_click.0 < Duration::from_millis(self.settings.double_click_ms() as u64) && (self.last_click.2 - e.root_x as i32).abs() < 4 && (self.last_click.3 - e.root_y as i32).abs() < 4;
         self.last_click = (now, w, e.root_x as i32, e.root_y as i32);
         match part {
+            Part::Drag | Part::Corner if edges != 0 => self.start_resize(w, e.root_x as i32, e.root_y as i32, edges),
             Part::Drag => {
                 let title_bar = ly < frame::margins(self.clients[&w].style).top;
                 if double && title_bar && self.settings.collapse_on_double_click() && self.clients[&w].has_collapse {
@@ -1674,7 +1862,7 @@ impl Wm {
                 self.drag = Drag::Box { win: w, part };
                 self.grab_pointer();
             }
-            Part::Grow | Part::Corner => self.start_resize(w, e.root_x as i32, e.root_y as i32, false),
+            Part::Grow | Part::Corner => self.start_resize(w, e.root_x as i32, e.root_y as i32, EDGE_B | EDGE_R),
             _ => {}
         }
         self.x.flush();
@@ -1684,7 +1872,6 @@ impl Wm {
         let (rx, ry) = (e.root_x as i32, e.root_y as i32);
         let s = self.s;
         let live = self.settings.live_drag();
-        let wa = self.workarea();
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Move { win, dx, dy, start, mut moved, mut outline, mut snap } => {
                 if !moved && (rx - start.0).abs() < 3 && (ry - start.1).abs() < 3 {
@@ -1698,7 +1885,7 @@ impl Wm {
                 };
                 let nx = rx - dx;
                 // Keep the title bar reachable below the menu bar.
-                let ny = (ry - dy).max(wa.y).min(self.screen.1 - 10 * s);
+                let ny = (ry - dy).max(self.workarea_at(rx, ry).y).min(self.screen.1 - 10 * s);
                 if live {
                     if let Some(c) = self.clients.get_mut(&win) {
                         c.x = nx;
@@ -1722,29 +1909,51 @@ impl Wm {
                 }
                 self.drag = Drag::Move { win, dx, dy, start, moved, outline, snap };
             }
-            Drag::Resize { win, ox, oy, w0, h0, left, mut outline } => {
+            Drag::Resize { win, ox, oy, g0, edges, mut outline } => {
                 let Some(c) = self.clients.get(&win) else { return };
+                let (x0, y0, w0, h0) = g0;
                 let (minw, minh) = (c.min.0.max(80 * s), c.min.1.max(40 * s));
-                let nw = (w0 + if left { ox - rx } else { rx - ox }).clamp(minw, c.max.0);
-                let nh = (h0 + ry - oy).clamp(minh, c.max.1);
+                let (dx, dy) = (rx - ox, ry - oy);
+                let mut nw = w0;
+                if edges & EDGE_R != 0 {
+                    nw = w0 + dx;
+                } else if edges & EDGE_L != 0 {
+                    nw = w0 - dx;
+                }
+                let mut nh = h0;
+                if edges & EDGE_B != 0 {
+                    nh = h0 + dy;
+                } else if edges & EDGE_T != 0 {
+                    // Not above the work area's top (the menu bar).
+                    let top = self.workarea_at(rx, ry).y;
+                    nh = h0 - dy.max(top - y0);
+                }
+                let nw = nw.clamp(minw.min(c.max.0), c.max.0);
+                let nh = nh.clamp(minh.min(c.max.1), c.max.1);
+                // The left and top edges move the window; the others stay put.
+                let nx = if edges & EDGE_L != 0 { x0 + w0 - nw } else { x0 };
+                let ny = if edges & EDGE_T != 0 { y0 + h0 - nh } else { y0 };
                 if live {
                     let c = self.clients.get_mut(&win).unwrap();
-                    if c.w != nw || c.h != nh {
+                    if c.w != nw || c.h != nh || c.x != nx || c.y != ny {
+                        c.x = nx;
+                        c.y = ny;
                         c.w = nw;
                         c.h = nh;
                         c.zoom_restore = None;
                         self.apply_geometry(win);
+                        self.update_net_state(win);
                     }
                 } else {
                     if let Some(o) = outline {
                         self.xor_outline(o);
                     }
                     let (l, r, t, b) = self.margins(c);
-                    let o = Rect::new(c.x, c.y, nw + l + r, nh + t + b);
+                    let o = Rect::new(nx, ny, nw + l + r, nh + t + b);
                     self.xor_outline(o);
                     outline = Some(o);
                 }
-                self.drag = Drag::Resize { win, ox, oy, w0, h0, left, outline };
+                self.drag = Drag::Resize { win, ox, oy, g0, edges, outline };
             }
             Drag::Box { win, part } => {
                 // Show the box pressed only while the pointer is over it.
@@ -1760,7 +1969,7 @@ impl Wm {
                 }
                 self.drag = Drag::Box { win, part };
             }
-            Drag::None => {}
+            Drag::None => self.hover_frame(e.event, e.event_x as i32, e.event_y as i32),
         }
         self.x.flush();
     }
@@ -1781,7 +1990,7 @@ impl Wm {
                     return;
                 }
                 if moved && !self.settings.live_drag() {
-                    let wa = self.workarea();
+                    let wa = self.workarea_at(rx, ry);
                     if let Some(c) = self.clients.get_mut(&win) {
                         c.x = rx - dx;
                         c.y = (ry - dy).max(wa.y);
@@ -1802,6 +2011,8 @@ impl Wm {
                         let (l, r, t, b) = self.margins(c);
                         let (nw, nh) = (o.w - l - r, o.h - t - b);
                         let c = self.clients.get_mut(&win).unwrap();
+                        c.x = o.x;
+                        c.y = o.y;
                         c.w = nw;
                         c.h = nh;
                         c.zoom_restore = None;
@@ -1863,7 +2074,10 @@ impl Wm {
             let restack = m & u16::from(ConfigWindow::STACK_MODE) != 0;
             let w = e.window;
             if c.ty != Ty::Dock && c.ty != Ty::Notification {
-                let wa = self.workarea();
+                let wa = match self.clients.get(&w) {
+                    Some(c) => self.workarea_at(c.x + c.w / 2, c.y.max(0) + 1),
+                    None => self.workarea(),
+                };
                 let c = self.clients.get_mut(&w).unwrap();
                 if c.y < wa.y && c.decorated {
                     c.y = wa.y;
@@ -1977,7 +2191,15 @@ impl Wm {
             let (rx, ry) = (d[0] as i32, d[1] as i32);
             match d[2] {
                 8 => self.start_move(w, rx, ry),
-                0..=7 => self.start_resize(w, rx, ry, matches!(d[2], 0 | 6 | 7)),
+                0..=7 => {
+                    // The client grabbed the pointer for its own edge; let go.
+                    let _ = self.x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    self.start_resize(w, rx, ry, moveresize_edges(d[2]))
+                }
+                9 => {
+                    let (rx, ry, _) = self.x.query_pointer();
+                    self.start_resize(w, rx, ry, EDGE_B | EDGE_R)
+                }
                 11 => {
                     self.drag = Drag::None;
                     let _ = self.x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
@@ -2108,9 +2330,7 @@ impl Wm {
             }
         } else if e.atom == a._NET_WM_STRUT_PARTIAL || e.atom == a._NET_WM_STRUT {
             let mut c = self.clients.remove(&e.window).unwrap();
-            let st = self.x.get_prop_u32s(e.window, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL);
-            let st = if st.len() >= 4 { st } else { self.x.get_prop_u32s(e.window, a._NET_WM_STRUT, AtomEnum::CARDINAL) };
-            c.strut = if st.len() >= 4 { [st[0], st[1], st[2], st[3]] } else { [0; 4] };
+            c.strut = self.read_strut(e.window);
             self.clients.insert(e.window, c);
             self.update_root_geometry();
         } else if e.atom == u32::from(AtomEnum::WM_NORMAL_HINTS) || e.atom == a._NEOOS9_FRAME_STYLE || e.atom == a._MOTIF_WM_HINTS {

@@ -154,6 +154,8 @@ fn pipewire_config_runs(prog: &str) -> bool {
     })
 }
 
+/// Started by `start_keyring`; their autostart entries are skipped.
+const KEYRING: [&str; 1] = ["gnome-keyring-daemon"];
 const AUDIO: [&str; 3] = ["pipewire", "pipewire-pulse", "wireplumber"];
 /// Authentication agents, by command name (cut to 15 characters) and path.
 const POLKIT_AGENTS: [(&str, &[&str]); 6] = [
@@ -171,7 +173,10 @@ const POLKIT_AGENTS: [(&str, &[&str]); 6] = [
 fn start_services() -> Vec<&'static str> {
     let s = platinum::Settings::load();
     let procs = own_processes();
-    let mut handled = vec![];
+    let mut handled: Vec<&'static str> = vec![];
+    if s.bool_or("start-keyring", true) && xdg::which("gnome-keyring-daemon").is_some() {
+        handled.extend(KEYRING);
+    }
     // PipeWire. One left over from an earlier login still talks to that
     // login's (gone) session bus, so apps here get no sound: restart it.
     if s.bool_or("start-pipewire", true) && xdg::which("pipewire").is_some() && !procs.iter().any(|p| p.1 == "pulseaudio") {
@@ -310,13 +315,50 @@ fn gtk_theme_installed() -> bool {
     [home.join(".themes/NeoOS9"), home.join(".local/share/themes/NeoOS9"), PathBuf::from("/usr/share/themes/NeoOS9"), PathBuf::from("/usr/local/share/themes/NeoOS9")].iter().any(|p| p.exists())
 }
 
+/// Run the session on a D-Bus session bus of its own. Display managers'
+/// Xsession scripts don't always start one; without it the first app to need
+/// D-Bus autolaunches a stray bus, and services on it (the keyring) are not
+/// the ones login started.
+fn ensure_session_bus() {
+    let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    if (!addr.is_empty() && bus_alive(&addr)) || std::env::var_os("NEOOS9_BUS_STARTED").is_some() {
+        return;
+    }
+    if xdg::which("dbus-run-session").is_none() {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let err = Command::new("dbus-run-session").arg("--").arg(exe()).arg("session").env("NEOOS9_BUS_STARTED", "1").env_remove("DBUS_SESSION_BUS_ADDRESS").exec();
+    eprintln!("neoos9: could not start a session bus: {err}");
+}
+
+/// Join the keyring that login (PAM) started and unlocked with the user's
+/// password, so apps find their saved logins on this session's bus instead
+/// of D-Bus starting a second, locked keyring.
+fn start_keyring() {
+    if !platinum::Settings::load().bool_or("start-keyring", true) || xdg::which("gnome-keyring-daemon").is_none() {
+        return;
+    }
+    let Ok(out) = Command::new("gnome-keyring-daemon").args(["--start", "--components=pkcs11,secrets"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                std::env::set_var(k, v);
+            }
+        }
+    }
+}
+
 pub fn run() {
+    ensure_session_bus();
     std::env::set_var("XDG_CURRENT_DESKTOP", "NeoOS9");
     std::env::set_var("XDG_SESSION_DESKTOP", "neoos9");
     std::env::set_var("DESKTOP_SESSION", "neoos9");
     std::env::set_var("XDG_SESSION_TYPE", "x11");
     // NeoOS's own programs as the default apps (unless the user chose others).
     neoui::xdg::write_default_apps();
+    // Before anything can D-Bus-activate a keyring of its own.
+    start_keyring();
     crate::portal::setup();
     if gtk_theme_installed() && std::env::var_os("GTK_THEME").is_none() && platinum::Settings::load().bool_or("theme-gtk", true) {
         std::env::set_var("GTK_THEME", "NeoOS9");

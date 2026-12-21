@@ -69,6 +69,35 @@ pub(crate) fn desktop_picture(s: &platinum::Settings, w: i32, h: i32) -> platinu
     platinum::Image { w, h, px: c.px }
 }
 
+/// The desktop across several displays (`mons`, in the same units as w×h):
+/// the desktop picture placed on each display by itself, not stretched over
+/// all of them.
+pub(crate) fn desktop_screens(s: &platinum::Settings, w: i32, h: i32, mons: &[platinum::Rect]) -> platinum::Image {
+    let full = platinum::Rect::new(0, 0, w, h);
+    let mons: Vec<platinum::Rect> = mons.iter().map(|m| m.intersect(&full)).filter(|m| !m.is_empty()).collect();
+    if mons.len() < 2 {
+        return desktop_picture(s, w, h);
+    }
+    // The pattern everywhere (gaps between displays of different sizes).
+    let mut c = Canvas::new(w, h);
+    let pat = platinum::theme::pattern(s.pattern_id());
+    let (pw, ph) = (pat.w.max(1), pat.h.max(1));
+    for y in (0..h).step_by(ph as usize) {
+        for x in (0..w).step_by(pw as usize) {
+            c.image(&pat, x, y);
+        }
+    }
+    let mut made: Vec<((i32, i32), platinum::Image)> = vec![];
+    for m in &mons {
+        if !made.iter().any(|(sz, _)| *sz == (m.w, m.h)) {
+            made.push(((m.w, m.h), desktop_picture(s, m.w, m.h)));
+        }
+        let img = &made.iter().find(|(sz, _)| *sz == (m.w, m.h)).unwrap().1;
+        c.image(img, m.x, m.y);
+    }
+    platinum::Image { w, h, px: c.px }
+}
+
 /// The login theme's own folder for the user's desktop: made (and given to
 /// the user) when the theme is installed, so the login screen can follow
 /// the desktop without asking for a password each time.
